@@ -336,13 +336,18 @@ def _stream_writer(q, paths, stats, stop_event) -> None:
     "hashers": [hashlib.sha256() for each path], "error": None,
     "items": 0}``; the writer updates bytes/sha256 incrementally per
     buffer and counts one item per dequeued buffer (not per channel).
-    On the first ``OSError`` the exception is recorded, ``stop_event``
-    tells the producer to stop, and the loop exits without further
-    writes. Never raises: every opened file is closed in ``finally``.
+    On the first ``OSError`` — a failed open, write, or close — the
+    exception is recorded, ``stop_event`` tells the producer to stop,
+    and the loop exits without further writes. Files are opened
+    incrementally so a mid-open failure still closes the channels
+    already opened; every close is guarded the same way (a close-time
+    flush failure is recorded when it is the first error, never
+    masked). The writer never raises: all cleanup lives in ``finally``.
     """
     files = []
     try:
-        files = [_opener(p, "wb") for p in paths]
+        for p in paths:
+            files.append(_opener(p, "wb"))
         while True:
             item = q.get()
             if item is None:
@@ -358,7 +363,12 @@ def _stream_writer(q, paths, stats, stop_event) -> None:
         stop_event.set()
     finally:
         for f in files:
-            f.close()
+            try:
+                f.close()
+            except OSError as exc:
+                if stats["error"] is None:
+                    stats["error"] = exc
+                    stop_event.set()
 
 
 def _write_sidecar(path: Path, ns, cfg: dict, achieved: float, ratio: float,

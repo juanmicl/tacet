@@ -397,6 +397,66 @@ def test_stream_writer_enospc_sets_stop_event(tmp_path):
     assert isinstance(stats["error"], OSError)
 
 
+def test_stream_writer_close_failure_never_raises(tmp_path):
+    # A close()-time flush failure (real ENOSPC class: buffered writes
+    # succeed, close re-flushes and re-raises) must not escape the
+    # writer: error recorded, stop_event set, no traceback on stderr.
+    import errno, queue, threading
+    class CloseBoom:
+        def write(self, data): pass
+        def close(self): raise OSError(errno.ENOSPC, "no space on close")
+    q, ev = queue.Queue(), threading.Event()
+    stats = _stream_stats(1)
+    old = pluto._opener
+    pluto._opener = lambda path, mode: CloseBoom()
+    err = io.StringIO()
+    try:
+        t = threading.Thread(target=pluto._stream_writer,
+                             args=(q, [tmp_path / "x.cs16"], stats, ev))
+        t.start()
+        q.put(b"data"); q.put(None)
+        with contextlib.redirect_stderr(err):
+            t.join(timeout=5)
+    finally:
+        pluto._opener = old
+    assert not t.is_alive()
+    assert "Traceback" not in err.getvalue()   # nothing escaped the writer
+    assert isinstance(stats["error"], OSError)
+    assert ev.is_set()
+
+
+def test_stream_writer_mid_open_failure_closes_opened(tmp_path):
+    # If the second channel open fails, the FIRST already-opened file
+    # must still be closed by the finally block (no fd leak), with the
+    # error recorded and the producer told to stop.
+    import errno, queue, threading
+    opened, closed = [], []
+    class Fake:
+        def write(self, data): pass
+        def close(self): closed.append("closed")
+    def opener(path, mode):
+        if len(opened) == 1:
+            raise OSError(errno.ENOSPC, "no space on second open")
+        opened.append(Fake())
+        return opened[-1]
+    q, ev = queue.Queue(), threading.Event()
+    stats = _stream_stats(2)
+    old = pluto._opener
+    pluto._opener = opener
+    try:
+        t = threading.Thread(target=pluto._stream_writer,
+                             args=(q, [tmp_path / "a.cs16",
+                                       tmp_path / "b.cs16"], stats, ev))
+        t.start()
+        q.put(b"data"); t.join(timeout=5)
+    finally:
+        pluto._opener = old
+    assert closed == ["closed"]        # the first open survived as a close
+    assert isinstance(stats["error"], OSError)
+    assert ev.is_set()
+    assert stats["items"] == 0
+
+
 # --- 4. Entry schema round-trip through the REAL front-end ---------------------
 
 
