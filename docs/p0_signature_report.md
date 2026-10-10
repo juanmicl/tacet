@@ -137,31 +137,51 @@ within 5.17-5.25 GHz), not sensitivity.**
 
 The streaming capture cycle enabled the first hardware measurement of
 sustained Pluto+ to host
-throughput over both transports, with the rate guard arbitrating (mono
+throughput. Summary of every measurement (rate guard arbitrating, mono
 aborts below 90% of requested):
 
-- USB gadget link: 3.5 Msps cs16 measured (17.5% of the 20 Msps
-  requested).
-- Gigabit Ethernet link: 5.8 Msps via the streaming path, 6.2 Msps via
-  the buffered reference (~29-31%); both agree within 5%, so the new
-  streaming code is not the bottleneck.
-- The morning O4 captures (13:45-13:52) ran at 2 Msps (manifest
-  `sample_rate_sps`), comfortably inside what the transport sustains.
+- 20 Msps requested: 3.5 Msps over the USB gadget (17.5%), 5.8 Msps via
+  the streaming path and 6.2 Msps via the buffered reference over
+  gigabit Ethernet (~29-31%). Both implementations agree within 5%, so
+  the streaming code is not the bottleneck.
+- Reduced rates (`--rate-msps`) over gigabit: 3.1 Msps at a 5 Msps
+  request (62.3%), 1.92 at 2.56 (74.9%); buffered reference at 2.56:
+  1.97 (77.0%). Over USB: 1.63 at 2.56 (63.7%), 1.99 after a Pluto+
+  power cycle (77.6%). The power cycle did not restore the numbers
+  below.
+- The morning O4 captures (13:45-13:52) passed the same guard at
+  2 Msps. That pass is not reproduced this evening on either transport
+  and stays unreconciled (plausibly a healthier USB link at that time).
+
+Findings:
+
+- The per-buffer overhead is FIXED, not proportional: ~0.13 s per buffer
+  over gigabit and ~0.23 s over USB, size-independent across 1.7-4.2 MB
+  buffers, identical for the buffered and streaming implementations. A
+  time-sized buffer (4 s) keeps the ratio highest, but:
+- Fill time caps the buffer: a 2**23 buffer (3.3 s silent fill at
+  2.56 Msps) dropped the link with errno 110 on BOTH transports. The
+  stream buffer cap is 2**21 (fill ~1 s or less).
+- Net result: the best sustained rate measured today is ~77% of
+  2.56 Msps cs16 (~5 MB/s), and no (rate, transport) pair passes the
+  90% guard this evening.
 
 Consequences:
 
 - The true-O4-bandwidth item above stays OPEN: it needs at least
-  10 Msps and this setup sustains ~6 Msps cs16 (~25 MB/s) today. Next
-  lever is Pluto-to-host transport tuning (iperf3 against the Pluto+,
-  Pluto TCP buffers, CPU governor); the USB2 gadget tops out below the
-  requirement.
+  10 Msps. Transport tuning backlog: iperf3 against the Pluto+ over
+  Ethernet, Pluto-side TCP buffers and TCP_NODELAY, CPU governor, and a
+  controlled repeat of the morning conditions (fresh boot, USB) to
+  reconcile the unreproduced pass.
 - Detection impact: none for the hopping architecture. O4 is an easy
   energy target (+25.7 dB matched SNR in 2 MHz); coverage of the agile
   5.17-5.25 GHz channel comes from sweeping in windows the transport
   sustains, not from wideband instantaneous bandwidth.
 - Reduced-rate streaming is available now: `tacet capture stream ...
   --rate-msps N` (2.083-61.44; the AD9361 rounds to the nearest
-  realizable rate).
+  realizable rate). At this evening's measured ceiling the 90% guard
+  still aborts; the guard doing its job is itself verified on hardware
+  (clean abort, zero-orphan, rc 2, six times today).
 
 ## Results — ELRS control link (2.4 GHz ISM)
 
