@@ -48,9 +48,10 @@ is deleted; the manifest append itself is front-end-owned and its
 failure path removes the same file set via the ``sidecar_path`` extra.
 
 Test seams: ``pluto._set_device_factory(callable)`` replaces the pyadi
-constructor, ``pluto._clock`` drives the rate guard, and
-``pluto._opener`` stands in for the streaming writer's file opens; the
-test suite resets them in try/finally.
+constructor, ``pluto._clock`` drives the rate guard, ``pluto._wall_clock``
+drives the stream progress heartbeat, and ``pluto._opener`` stands in
+for the streaming writer's file opens; the test suite resets them in
+try/finally.
 """
 
 import errno
@@ -144,6 +145,10 @@ SCAN_SCENARIOS = frozenset({"coherence-cal"})
 _device_factory = None
 # Test seam: monotonic clock driving the rate guard.
 _clock = time.monotonic
+# Test seam: monotonic clock driving the stream progress heartbeat
+# (deliberately NOT _clock: scripted _clock fixtures for the rate guard
+# must stay untouched by the heartbeat gate).
+_wall_clock = time.monotonic
 # Test seam: binary file opener for the streaming writer.
 _opener = open
 
@@ -385,7 +390,8 @@ def _stream_writer(q, paths, stats, stop_event) -> None:
                     stop_event.set()
 
 
-def _stream_produce(sdr, q, stop_event, target: int, rate: int) -> dict:
+def _stream_produce(sdr, q, stop_event, target: int, rate: int,
+                    free_fn=None) -> dict:
     """Producer half of the stream capture: rx() -> convert -> enqueue.
 
     Runs in the caller's thread until the first stop condition and then
@@ -399,10 +405,18 @@ def _stream_produce(sdr, q, stop_event, target: int, rate: int) -> dict:
       over timed seconds) below ``RATE_GUARD_MIN_RATIO`` of the requested
       rate -> ``"early_rate_guard"`` (mono scenarios always abort — the
       caller owns the ValueError);
-    - ``KeyboardInterrupt`` from rx() -> ``"interrupt"``; any other
-      rx() exception -> ``"rx_error"``;
+    - ``KeyboardInterrupt`` anywhere in the per-iteration body (rx(),
+      conversion, enqueue, bookkeeping) -> ``"interrupt"``: the
+      half-processed buffer is simply not enqueued; any other rx()
+      exception -> ``"rx_error"``;
     - ``samples >= target`` (only judged when ``target > 0``: duration 0
       streams until Ctrl+C, never by sample count) -> ``"target"``.
+
+    Progress heartbeat: once per iteration the ``_wall_clock`` gate is
+    checked; every 5 s one line goes to stderr (samples, achieved rate,
+    drops, plus free disk when ``free_fn`` is given) so an open-ended
+    stream is never silent. The gate reads ``_wall_clock`` only (never
+    ``_clock``), so scripted rate-guard fixtures stay untouched.
 
     Each iteration converts the fresh buffer via ``_to_iq_bytes`` and
     enqueues it non-blocking (mono = bare bytes); ``queue.Full`` counts
@@ -417,39 +431,57 @@ def _stream_produce(sdr, q, stop_event, target: int, rate: int) -> dict:
     samples = 0           # device reads; updated after the enqueue step
     window_samples = 0    # timed samples inside the windows (guard math)
     wall_start = _clock()
+    last_beat = _wall_clock()
     stop_reason = None
     while True:
         if stop_event.is_set():
             break
+        now = _wall_clock()
+        if now - last_beat >= 5.0:
+            beat_elapsed = sum(windows)
+            beat_achieved = (window_samples / beat_elapsed
+                             if beat_elapsed > 0 else 0.0)
+            line = (f"stream: {samples} samples, "
+                    f"{beat_achieved / 1e6:.2f} Msps achieved, "
+                    f"{drops} drops")
+            if free_fn is not None:
+                line += f", {free_fn() / 2**30:.2f} GiB free"
+            print(line, file=sys.stderr)
+            last_beat = now
         try:
-            t0 = _clock()
-            buf = sdr.rx()
-            windows.append(_clock() - t0)
-        except KeyboardInterrupt:
-            stop_reason = "interrupt"
-            break
-        except Exception:
-            stop_reason = "rx_error"
-            break
-        window_samples += len(buf)
-        if len(windows) == MIN_RATE_WINDOWS:
-            elapsed = sum(windows)
-            achieved = (window_samples / elapsed if elapsed > 0
-                        else math.inf)
-            if achieved / rate < RATE_GUARD_MIN_RATIO:
-                stop_reason = "early_rate_guard"
+            try:
+                t0 = _clock()
+                buf = sdr.rx()
+                windows.append(_clock() - t0)
+            except Exception:
+                stop_reason = "rx_error"
                 break
-        item = _to_iq_bytes(buf)
-        try:
-            q.put(item, block=False)
-        except queue.Full:
-            drops += 1
-        if stop_event.is_set():
-            stop_reason = "writer_stopped"
-            break
-        samples += len(buf)
-        if target > 0 and samples >= target:
-            stop_reason = "target"
+            window_samples += len(buf)
+            if len(windows) == MIN_RATE_WINDOWS:
+                elapsed = sum(windows)
+                achieved = (window_samples / elapsed if elapsed > 0
+                            else math.inf)
+                if achieved / rate < RATE_GUARD_MIN_RATIO:
+                    stop_reason = "early_rate_guard"
+                    break
+            item = _to_iq_bytes(buf)
+            try:
+                q.put(item, block=False)
+            except queue.Full:
+                drops += 1
+            if stop_event.is_set():
+                stop_reason = "writer_stopped"
+                break
+            samples += len(buf)
+            if target > 0 and samples >= target:
+                stop_reason = "target"
+                break
+        except KeyboardInterrupt:
+            # Ctrl+C landing anywhere in the iteration body (not just
+            # inside rx()) is still a clean interrupt: the half-processed
+            # buffer is not enqueued and the capture finalizes as a
+            # partial instead of being discarded upstream.
+            stop_reason = "interrupt"
             break
     elapsed = sum(windows)
     achieved = window_samples / elapsed if elapsed > 0 else math.inf
@@ -544,9 +576,10 @@ def _stream_once(ns, session_dir: Path, index: int) -> dict | None:
     against a bounded queue drained by ``_stream_writer``. Finalization
     order is fixed: ``None`` sentinel -> writer join (a KeyboardInterrupt
     during the join degrades to a bounded best-effort join so Ctrl+C
-    never orphans the file set) -> map ``"writer_stopped"`` (or an
-    unlabeled early stop) to ``"disk_full"``/``"writer_error"`` via
-    ``stats["error"]`` -> early rate guard: discard the FULL file set
+    never orphans the file set) -> map any stop reason except the early
+    rate guard to ``"disk_full"``/``"writer_error"`` via
+    ``stats["error"]`` (a recorded writer error always means the tail
+    is untrusted) -> early rate guard: discard the FULL file set
     and raise ValueError (mono always aborts; buffers already on disk
     die with it) -> zero total bytes: discard, note on stderr, return
     None -> otherwise write the stream sidecar and return the manifest
@@ -595,8 +628,13 @@ def _stream_once(ns, session_dir: Path, index: int) -> dict | None:
     writer.start()
 
     try:
-        result = _stream_produce(sdr, q, stop_event, target, rate)
+        result = _stream_produce(sdr, q, stop_event, target, rate,
+                                 free_fn=lambda: shutil.disk_usage(
+                                     str(paths[0].parent)).free)
     except KeyboardInterrupt:
+        # Last-resort leg: _stream_produce now catches KeyboardInterrupt
+        # around its whole iteration body, so this only fires if the
+        # interrupt lands between iterations or in the harness itself.
         _shutdown_writer(q, writer)
         _discard(paths, sidecar)
         print("interrupted; partial capture removed", file=sys.stderr)
@@ -626,8 +664,12 @@ def _stream_once(ns, session_dir: Path, index: int) -> dict | None:
             writer.join(timeout=2.0)
 
         stop_reason = result["stop_reason"]
-        if (stats["error"] is not None
-                and stop_reason in (None, "writer_stopped")):
+        # A recorded writer error always means the tail is untrusted, so
+        # the mapping covers every stop reason except "early_rate_guard"
+        # (that leg discards the whole capture below): a producer that
+        # hit its target or an interrupt in the same window the writer
+        # died must not claim a clean full capture.
+        if stats["error"] is not None and stop_reason != "early_rate_guard":
             enospc = (isinstance(stats["error"], OSError)
                       and stats["error"].errno == errno.ENOSPC)
             stop_reason = "disk_full" if enospc else "writer_error"

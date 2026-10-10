@@ -4,8 +4,9 @@ The FakeAd9361 here exposes ONLY the real pyadi attribute surface and
 raises on unknown attribute names: that is the guard against the
 notebook-02 silent-no-op bug class, where a typo'd property write on the
 real AD9361 object was silently ignored and the configuration never
-reached the hardware. Seams under test: ``pluto._set_device_factory``
-and ``pluto._clock`` (both reset in try/finally).
+reached the hardware. Seams under test: ``pluto._set_device_factory``,
+``pluto._clock`` (rate guard) and ``pluto._wall_clock`` (stream
+heartbeat), each reset in try/finally.
 """
 
 import contextlib
@@ -325,7 +326,7 @@ def test_validate_envelope_pluto():
 
 
 def test_validate_stream_duration_zero_and_uncapped():
-    ns = make_ns(scenario="stream", duration_s=0.0)   # helper near line 277
+    ns = make_ns(scenario="stream", duration_s=0.0)
     pluto.validate(ns)                                # must not raise
     pluto.validate(make_ns(scenario="stream", duration_s=600.0))
 
@@ -952,6 +953,46 @@ def test_stream_enospc_midstream_keeps_partial():
         assert "stream partial: disk_full" in parts["notes_warn"]
 
 
+def test_stream_close_failure_maps_target_to_disk_full():
+    # A writer close()-time ENOSPC after a clean target stop must not be
+    # recorded as a clean "target" capture: the stop-reason mapping covers
+    # every stop reason except "early_rate_guard", because a recorded
+    # stats["error"] always means the tail is untrusted.
+    import errno
+
+    class _CloseFull:
+        """Writes land on the real file; close() re-raises ENOSPC."""
+
+        def __init__(self, f):
+            self._f = f
+
+        def write(self, data):
+            self._f.write(data)
+
+        def close(self):
+            self._f.close()
+            raise OSError(errno.ENOSPC, "no space on close")
+
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=1.0)
+    with _pluto_ctx(rx_fn=mono_rx_fn()):
+        session = Path("data/signature_capture/20261010T000008Z")
+        session.mkdir(parents=True)
+        old = pluto._opener
+        pluto._opener = lambda path, mode: _CloseFull(open(path, mode))
+        try:
+            parts = pluto.capture_once(ns, session, 0)
+        finally:
+            pluto._opener = old
+        assert parts is not None
+        base = session / "stream_000.cs16"
+        assert base.exists()
+        assert base.stat().st_size > 0
+        side = json.loads((session / "stream_000.json").read_text())
+        assert side["stop_reason"] == "disk_full"
+        assert side["duration_s"] == parts["duration_s"]
+        assert "stream partial: disk_full" in parts["notes_warn"]
+
+
 def test_stream_produce_counts_drops_without_blocking():
     # Unit test of the producer loop (no threads, no real writer): the
     # fake queue REJECTS exactly the first 3 puts (queue.Full) and
@@ -998,6 +1039,104 @@ def test_stream_produce_counts_drops_without_blocking():
     assert sdr.calls == 3                      # a drop never triggers a re-read
     assert stats["windows"] == [0.001, 0.001, 0.001]
     assert not ev.is_set()                     # producer never sets the event
+
+
+def test_stream_produce_heartbeat_line():
+    # Progress heartbeat (one line every ~5 s with samples,
+    # achieved rate, drops, free space): a scripted _wall_clock that
+    # crosses the 5 s threshold mid-capture fires exactly one stderr
+    # line. No sleeps; _clock (rate guard) and _wall_clock (heartbeat)
+    # are scripted independently so neither consumes the other's values.
+    import queue
+    import threading
+
+    class _AcceptQueue:
+        def __init__(self):
+            self.accepted = []
+
+        def put(self, item, block=True, timeout=None):
+            self.accepted.append(item)
+
+    class _StubSdr:
+        def __init__(self):
+            self.calls = 0
+
+        def rx(self):
+            self.calls += 1
+            return np.zeros(BUF_MONO, dtype=np.complex64)
+
+    # _clock: wall_start + 2 reads per timed rx() + the final wall read;
+    # every window 1 ms so the early rate guard stays clear.
+    clock_seq = iter([0.000, 0.001, 0.002, 0.003, 0.004, 0.005,
+                      0.006, 0.007])
+    # _wall_clock: the init beat + one gate read per iteration; the 6.0
+    # gate (iteration 2) is the first past the 5 s threshold.
+    wall_seq = iter([0.0, 1.0, 6.0, 7.0])
+    sdr, fake_q = _StubSdr(), _AcceptQueue()
+    ev = threading.Event()                     # real Event, never set
+    old_clock, old_wall = pluto._clock, pluto._wall_clock
+    pluto._clock = lambda: next(clock_seq)
+    pluto._wall_clock = lambda: next(wall_seq)
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            stats = pluto._stream_produce(
+                sdr, fake_q, ev, target=3 * BUF_MONO, rate=MONO_RATE,
+                free_fn=lambda: 10 * 2**30)
+    finally:
+        pluto._clock = old_clock
+        pluto._wall_clock = old_wall
+    assert stats["stop_reason"] == "target"
+    line = err.getvalue().strip()
+    assert line.startswith("stream: ")
+    assert f"{BUF_MONO} samples" in line       # one buffer banked pre-gate
+    assert "1048.58 Msps achieved" in line     # BUF_MONO / 1 ms window
+    assert "0 drops" in line
+    assert "10.00 GiB free" in line
+
+
+def test_stream_produce_interrupt_in_body_not_at_rx():
+    # A KeyboardInterrupt landing in the per-iteration body AFTER rx()
+    # (here: the queue put) must finalize as a clean "interrupt" stop
+    # instead of escaping the producer (which would make _stream_once
+    # discard the capture); the half-processed buffer is not enqueued
+    # and not counted.
+    import threading
+
+    class _KiOnFirstPut:
+        def __init__(self):
+            self.calls = 0
+
+        def put(self, item, block=True, timeout=None):
+            self.calls += 1
+            raise KeyboardInterrupt
+
+    class _StubSdr:
+        def __init__(self):
+            self.calls = 0
+
+        def rx(self):
+            self.calls += 1
+            return np.zeros(BUF_MONO, dtype=np.complex64)
+
+    clock_seq = iter([0.000, 0.001, 0.002, 0.003, 0.004, 0.005,
+                      0.006, 0.007])
+    wall_seq = iter([0.0, 1.0])                # init beat + iteration-1 gate
+    sdr, fake_q = _StubSdr(), _KiOnFirstPut()
+    ev = threading.Event()
+    old_clock, old_wall = pluto._clock, pluto._wall_clock
+    pluto._clock = lambda: next(clock_seq)
+    pluto._wall_clock = lambda: next(wall_seq)
+    try:
+        stats = pluto._stream_produce(sdr, fake_q, ev,
+                                      target=0, rate=MONO_RATE)
+    finally:
+        pluto._clock = old_clock
+        pluto._wall_clock = old_wall
+    assert stats["stop_reason"] == "interrupt"
+    assert stats["samples"] == 0               # buffer never enqueued
+    assert sdr.calls == 1                      # rx() itself had succeeded
+    assert fake_q.calls == 1
 
 
 # --- 16. Stream front-end: duration default, protocol flag, precheck,
@@ -1120,6 +1259,28 @@ def test_stream_main_rejects_existing_session_dir():
         assert "session dir already exists" in err
         assert "Traceback" not in err
         assert ctx.made == []                   # guard fired pre-open
+        assert not Path("manifest.json").exists()
+
+
+def test_stream_mkdir_oserror_diagnostics():
+    # An OSError that is NOT the collision (PermissionError on the data/
+    # parent here) must get its own diagnostic, not the misleading
+    # "already exists" message; rc 2, no traceback.
+    import errno
+
+    with _pluto_ctx(rx_fn=mono_rx_fn(), stamp="20261010T000012Z") as ctx:
+        def denied(path, *args, **kwargs):
+            raise PermissionError(errno.EACCES, "permission denied",
+                                  str(path))
+
+        with mock.patch.object(capture, "_disk_free", _roomy_disk()):
+            with mock.patch.object(Path, "mkdir", denied):
+                rc, out, err = _run_main(STREAM_ARGS + [
+                    "--duration-s", "0.0", "--repo-root", str(ctx.tmp)])
+        assert rc == 2
+        assert "cannot create session dir" in err
+        assert "already exists" not in err
+        assert "Traceback" not in err
         assert not Path("manifest.json").exists()
 
 
