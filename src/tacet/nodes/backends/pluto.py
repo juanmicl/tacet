@@ -34,7 +34,7 @@ The ``stream`` scenario writes a richer sidecar (``_write_stream_sidecar``)
 that additionally records the stop reason, drop count and wall clock.
 
 Stream capture: ``capture_once`` dispatches the ``stream`` scenario to
-``_stream_once`` — per-buffer int16 conversion in the rx loop with
+``_stream_once``: per-buffer int16 conversion in the rx loop with
 incremental writes on a writer thread (``_stream_writer``), so RAM stays
 flat regardless of duration. Partials are KEPT and flagged in
 ``operator_notes`` (``[stream partial: <reason>]``) instead of the
@@ -350,7 +350,7 @@ def _stream_writer(q, paths, stats, stop_event) -> None:
     "hashers": [hashlib.sha256() for each path], "error": None,
     "items": 0}``; the writer updates bytes/sha256 incrementally per
     buffer and counts one item per dequeued buffer (not per channel).
-    On the first ``OSError`` — a failed open, write, or close — the
+    On the first ``OSError`` (a failed open, write, or close) the
     exception is recorded, ``stop_event`` tells the producer to stop,
     and the loop exits without further writes. Files are opened
     incrementally so a mid-open failure still closes the channels
@@ -406,7 +406,7 @@ def _stream_produce(sdr, q, stop_event, target: int, rate: int) -> dict:
 
     Each iteration converts the fresh buffer via ``_to_iq_bytes`` and
     enqueues it non-blocking (mono = bare bytes); ``queue.Full`` counts
-    a drop and keeps going — the writer keeps up or the sidecar records
+    a drop and keeps going; the writer keeps up or the sidecar records
     the shortfall. Warm-up is the caller's job. Returns ``stop_reason``,
     ``drops``, ``samples``, ``windows`` (per-rx() wall durations),
     ``wall_s`` plus the achieved-rate evidence (``achieved``/``ratio``)
@@ -468,7 +468,7 @@ def _shutdown_writer(q, writer) -> None:
     The sentinel put is timed: a live writer drains its queue and takes
     it; a writer that died mid-run never will, so the put gives up
     instead of blocking forever on a queue nobody drains. The join is
-    bounded the same way — failure legs only need the thread gone, not
+    bounded the same way: failure legs only need the thread gone, not
     the bytes.
     """
     try:
@@ -554,7 +554,7 @@ def _stream_once(ns, session_dir: Path, index: int) -> dict | None:
 
     Unlike the buffered path, a partial stream (disk_full/writer_error/
     rx_error, or Ctrl+C with data on disk) is KEPT and flagged in
-    ``operator_notes`` — duration 0 means "until Ctrl+C", so the bytes
+    ``operator_notes``: duration 0 means "until Ctrl+C", so the bytes
     captured before the stop are the deliverable. Zero bytes captured,
     the early guard, and any post-write assembly failure still remove
     the FULL file set. It does NOT append to the manifest and does NOT

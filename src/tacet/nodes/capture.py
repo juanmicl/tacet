@@ -355,7 +355,7 @@ def main(argv=None) -> int:
         if args.scenario == "stream":
             # Session collision guard: a same-second rerun must never
             # silently merge into an existing (possibly still-live)
-            # stream session — exist_ok=False turns the collision into
+            # stream session; exist_ok=False turns the collision into
             # the OSError guard below.
             session_dir.mkdir(parents=True)
         else:
