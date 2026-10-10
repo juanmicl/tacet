@@ -31,6 +31,29 @@ CLI wraps `hackrf_transfer -r` only: the HackRF never transmits.
   run before it starts. A 5 s capture is ~200 MB.
 - `uv run python -m tests` green before you leave the desk.
 
+## Streaming (Pluto+) bench notes
+
+The `stream` scenario records continuously to disk (no RAM cap). The
+rate guard aborts mono captures below 90% of the requested rate, and a
+heartbeat line on stderr reports samples, achieved rate, drops and free
+disk every ~5 s.
+
+- **Transport first, drone never.** Transport validation needs only the
+  Pluto+: no quad, no battery. Confirm the rate guard passes at the
+  requested rate (or drop `--rate-msps`) before powering anything that
+  can overheat.
+- **O4 powered windows are short.** The air unit overheats when powered
+  and not flying; keep each powered window to a single capture (power
+  on, locate the channel, capture, power off) or add airflow on the
+  bench. `--duration-s` bounds the window; `--rate-msps` trades
+  bandwidth for headroom against the measured ~6 Msps transport
+  ceiling.
+- **Read the sidecar before trusting a session.** `wall_clock_s` vs the
+  byte-derived `duration_s` is the stall detector (a gap means transport
+  loss the drop counter cannot see); `stop_reason` distinguishes a clean
+  interrupt from a `disk_full` partial; `drops > 0` is flagged in
+  `operator_notes`.
+
 ## Gain procedure
 
 1. Start low: `--lna 16 --vga 16`.

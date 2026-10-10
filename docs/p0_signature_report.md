@@ -133,6 +133,36 @@ channel is in the bin, and a flat OFDM-like spectrum that fills whatever
 window it is given. Detection difficulty is band coverage (agile channel
 within 5.17-5.25 GHz), not sensitivity.**
 
+### Transport note (2026-10-10 evening): sustained capture rate on this host
+
+The streaming capture cycle enabled the first hardware measurement of
+sustained Pluto+ to host
+throughput over both transports, with the rate guard arbitrating (mono
+aborts below 90% of requested):
+
+- USB gadget link: 3.5 Msps cs16 measured (17.5% of the 20 Msps
+  requested).
+- Gigabit Ethernet link: 5.8 Msps via the streaming path, 6.2 Msps via
+  the buffered reference (~29-31%); both agree within 5%, so the new
+  streaming code is not the bottleneck.
+- The morning O4 captures (13:45-13:52) ran at 2 Msps (manifest
+  `sample_rate_sps`), comfortably inside what the transport sustains.
+
+Consequences:
+
+- The true-O4-bandwidth item above stays OPEN: it needs at least
+  10 Msps and this setup sustains ~6 Msps cs16 (~25 MB/s) today. Next
+  lever is Pluto-to-host transport tuning (iperf3 against the Pluto+,
+  Pluto TCP buffers, CPU governor); the USB2 gadget tops out below the
+  requirement.
+- Detection impact: none for the hopping architecture. O4 is an easy
+  energy target (+25.7 dB matched SNR in 2 MHz); coverage of the agile
+  5.17-5.25 GHz channel comes from sweeping in windows the transport
+  sustains, not from wideband instantaneous bandwidth.
+- Reduced-rate streaming is available now: `tacet capture stream ...
+  --rate-msps N` (2.083-61.44; the AD9361 rounds to the nearest
+  realizable rate).
+
 ## Results — ELRS control link (2.4 GHz ISM)
 
 Measured 2026-09-19, bench, Boxer only (drone off), RadioMaster Boxer at
