@@ -75,6 +75,9 @@ SCENARIOS = {
     "o4-capture": "record one fixed DJI O4 center frequency (single RX)",
     "control": "TX-OFF control capture (protocol noise) for the session "
                "(single RX)",
+    "stream": "continuous signature capture from a fixed center frequency, "
+              "streamed to disk buffer by buffer (duration 0 = until "
+              "Ctrl+C; needs the gigabit Ethernet link at 20 Msps)",
 }
 
 # Scenario-defined configuration: sample rate, RX channel count, protocol,
@@ -85,7 +88,8 @@ SCENARIOS = {
 # ~40 MB of RAM per recorded second and 20 Msps mono ~320 MB/s. The
 # planned follow-up that removes these caps is per-buffer int16
 # conversion with incremental channel-file writes inside the rx loop
-# (keeping the full-file-set zero-orphan semantics).
+# (keeping the full-file-set zero-orphan semantics); "stream" carries
+# the uncapped envelope for that follow-up.
 SCENARIO_CONFIG = {
     "coherence-cal": {
         "rate": 2_560_000, "dual": True, "protocol": "fm_carrier",
@@ -101,6 +105,11 @@ SCENARIO_CONFIG = {
         "rate": 2_560_000, "dual": False, "protocol": "noise",
         "purpose": "signature_capture", "rf_chain": "rx1",
         "max_duration_s": 120.0,
+    },
+    "stream": {
+        "rate": 20_000_000, "dual": False, "protocol": "other",
+        "purpose": "signature_capture", "rf_chain": "rx1",
+        "max_duration_s": float("inf"),
     },
 }
 
@@ -148,9 +157,10 @@ def validate(args) -> None:
     Envelope: 70-6000 MHz, gain 0-74.5 dB (continuous, no step sizes),
     duration 1 s up to the scenario's RAM-bound cap (15 s for the
     20 Msps mono o4-capture, 120 s for the 2.56 Msps scenarios; see
-    SCENARIO_CONFIG for the arithmetic). Raises ValueError with a
-    user-facing message; the front-end turns it into exit code 2
-    before anything is touched.
+    SCENARIO_CONFIG for the arithmetic). The stream scenario is the
+    exception: duration 0 or more, uncapped (0 = until Ctrl+C).
+    Raises ValueError with a user-facing message; the front-end turns
+    it into exit code 2 before anything is touched.
     """
     if getattr(args, "scan_fm", False) and args.freq_mhz is not None:
         raise ValueError(
@@ -158,10 +168,15 @@ def validate(args) -> None:
     if args.freq_mhz is not None and not 70 <= args.freq_mhz <= 6000:
         raise ValueError(
             f"--freq-mhz must be within 70-6000 MHz, got {args.freq_mhz}")
-    limit = SCENARIO_CONFIG[args.scenario]["max_duration_s"]
-    if not 1.0 <= args.duration_s <= limit:
-        raise ValueError(f"--duration-s must be 1-{limit:g} s for "
-                         f"{args.scenario}, got {args.duration_s}")
+    if args.scenario == "stream":
+        if args.duration_s < 0:
+            raise ValueError(f"--duration-s must be 0 or more for stream, "
+                             f"got {args.duration_s}")
+    else:
+        limit = SCENARIO_CONFIG[args.scenario]["max_duration_s"]
+        if not 1.0 <= args.duration_s <= limit:
+            raise ValueError(f"--duration-s must be 1-{limit:g} s for "
+                             f"{args.scenario}, got {args.duration_s}")
     if (args.lna, args.vga) != (32, 32):
         raise ValueError(
             "--lna/--vga are HackRF flags; set the Pluto+ gain with "
@@ -281,6 +296,18 @@ def _write_cs16(path: Path, samples) -> None:
     iq[1::2] = np.clip(np.imag(z), -32768, 32767)
     path.parent.mkdir(parents=True, exist_ok=True)
     iq.tofile(str(path))
+
+
+def _to_iq_bytes(z: np.ndarray) -> bytes:
+    """One channel buffer as interleaved int16 I/Q bytes (cs16 on disk).
+
+    Same clip semantics as _write_cs16; the copy detaches the buffer
+    from pyadi-owned memory before it crosses to the writer thread.
+    """
+    iq = np.empty(z.size * 2, dtype=np.int16)
+    iq[0::2] = np.clip(np.real(z), -32768, 32767)
+    iq[1::2] = np.clip(np.imag(z), -32768, 32767)
+    return iq.tobytes()
 
 
 def _discard(paths, sidecar: Path) -> None:

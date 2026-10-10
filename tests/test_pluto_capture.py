@@ -273,16 +273,17 @@ def test_open_pluto_write_order():
 # --- 3. Validator envelope ----------------------------------------------------
 
 
-def _ns(freq_mhz, duration_s, gain_db, scenario="o4-capture"):
+def make_ns(freq_mhz=5800.0, duration_s=1.0, gain_db=30.0,
+            scenario="o4-capture"):
     return SimpleNamespace(freq_mhz=freq_mhz, duration_s=duration_s,
                            gain_db=gain_db, lna=32, vga=32,
                            scenario=scenario, scan_fm=False)
 
 
 def test_validate_envelope_pluto():
-    pluto.validate(_ns(98.5, 5.0, 40.0))       # FM coherence carrier: pass
-    pluto.validate(_ns(87.5, 5.0, 40.0))       # lower FM edge: pass
-    for bad in [_ns(69.0, 5.0, 40.0), _ns(6001.0, 5.0, 40.0)]:
+    pluto.validate(make_ns(98.5, 5.0, 40.0))       # FM coherence carrier: pass
+    pluto.validate(make_ns(87.5, 5.0, 40.0))       # lower FM edge: pass
+    for bad in [make_ns(69.0, 5.0, 40.0), make_ns(6001.0, 5.0, 40.0)]:
         try:
             pluto.validate(bad)
             raise AssertionError(f"must reject freq {bad.freq_mhz}")
@@ -292,24 +293,52 @@ def test_validate_envelope_pluto():
     # complex128 (16 B/sample) and capture_once accumulates all buffers
     # before one concatenate (~2x peak). The 20 Msps mono o4-capture
     # caps at 15 s, the 2.56 Msps dual scenarios at 120 s.
-    pluto.validate(_ns(98.5, 120.0, 40.0, scenario="coherence-cal"))
-    pluto.validate(_ns(5800, 15.0, 40.0))      # o4-capture at its cap: pass
-    for bad in [_ns(98.5, 120.5, 40.0, scenario="coherence-cal"),
-                _ns(5800, 15.5, 40.0)]:
+    pluto.validate(make_ns(98.5, 120.0, 40.0, scenario="coherence-cal"))
+    pluto.validate(make_ns(5800, 15.0, 40.0))   # o4-capture at its cap: pass
+    for bad in [make_ns(98.5, 120.5, 40.0, scenario="coherence-cal"),
+                make_ns(5800, 15.5, 40.0)]:
         try:
             pluto.validate(bad)
             raise AssertionError(f"must reject duration {bad.duration_s} "
                                  f"for {bad.scenario}")
         except ValueError:
             pass
-    for bad in [_ns(98.5, 5.0, -1.0), _ns(98.5, 5.0, 74.6)]:
+    for bad in [make_ns(98.5, 5.0, -1.0), make_ns(98.5, 5.0, 74.6)]:
         try:
             pluto.validate(bad)
             raise AssertionError(f"must reject gain {bad.gain_db}")
         except ValueError:
             pass
-    pluto.validate(_ns(98.5, 5.0, 0.0))        # 0 dB: pass
-    pluto.validate(_ns(98.5, 5.0, 74.5))       # 74.5 dB: pass (no steps)
+    pluto.validate(make_ns(98.5, 5.0, 0.0))        # 0 dB: pass
+    pluto.validate(make_ns(98.5, 5.0, 74.5))       # 74.5 dB: pass (no steps)
+
+
+# --- 3b. stream scenario: uncapped duration envelope + IQ conversion ----------
+
+
+def test_validate_stream_duration_zero_and_uncapped():
+    ns = make_ns(scenario="stream", duration_s=0.0)   # helper near line 277
+    pluto.validate(ns)                                # must not raise
+    pluto.validate(make_ns(scenario="stream", duration_s=600.0))
+
+
+def test_validate_stream_rejects_negative():
+    import pytest
+    with pytest.raises(ValueError, match="0 or more"):
+        pluto.validate(make_ns(scenario="stream", duration_s=-1.0))
+
+
+def test_validate_o4_capture_still_capped():
+    import pytest
+    with pytest.raises(ValueError, match="1-15"):
+        pluto.validate(make_ns(scenario="o4-capture", duration_s=16.0))
+
+
+def test_to_iq_bytes_matches_write_cs16(tmp_path):
+    z = np.array([1e5 - 2e5j, -40000 + 40000j], dtype=np.complex64)
+    p = tmp_path / "ref.cs16"
+    pluto._write_cs16(p, z)
+    assert pluto._to_iq_bytes(z) == p.read_bytes()
 
 
 # --- 4. Entry schema round-trip through the REAL front-end ---------------------
