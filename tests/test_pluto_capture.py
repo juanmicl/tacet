@@ -213,6 +213,13 @@ def _hostile_channel():
     return np.array([None], dtype=object)
 
 
+def _stream_stats(n):
+    import hashlib
+    return {"bytes": [0] * n,
+            "hashers": [hashlib.sha256() for _ in range(n)],
+            "error": None, "items": 0}
+
+
 # --- 1. The notebook-02 guard ------------------------------------------------
 
 
@@ -339,6 +346,55 @@ def test_to_iq_bytes_matches_write_cs16(tmp_path):
     p = tmp_path / "ref.cs16"
     pluto._write_cs16(p, z)
     assert pluto._to_iq_bytes(z) == p.read_bytes()
+
+
+# --- 3c. Streaming writer thread -----------------------------------------------
+
+
+def test_stream_writer_writes_and_hashes(tmp_path):
+    import hashlib, queue, threading
+    p = tmp_path / "s_000.cs16"
+    q, ev = queue.Queue(), threading.Event()
+    stats = _stream_stats(1)
+    t = threading.Thread(target=pluto._stream_writer, args=(q, [p], stats, ev))
+    t.start()
+    data = b"\x01\x02\x03\x04"
+    q.put(data); q.put(None); t.join(timeout=5)
+    assert p.read_bytes() == data
+    assert stats["bytes"] == [4] and stats["items"] == 1
+    assert stats["hashers"][0].hexdigest() == hashlib.sha256(data).hexdigest()
+
+
+def test_stream_writer_dual_tuple_one_item_two_channels(tmp_path):
+    import queue, threading
+    p1, p2 = tmp_path / "a.cs16", tmp_path / "b.cs16"
+    q, ev = queue.Queue(), threading.Event()
+    stats = _stream_stats(2)
+    t = threading.Thread(target=pluto._stream_writer, args=(q, [p1, p2], stats, ev))
+    t.start()
+    q.put((b"\x01\x01", b"\x02\x02")); q.put(None); t.join(timeout=5)
+    assert p1.read_bytes() == b"\x01\x01" and p2.read_bytes() == b"\x02\x02"
+    assert stats["bytes"] == [2, 2] and stats["items"] == 1
+
+
+def test_stream_writer_enospc_sets_stop_event(tmp_path):
+    import errno, os, queue, threading
+    class BoomFile:
+        def write(self, data): raise OSError(errno.ENOSPC, "no space")
+        def close(self): pass
+    q, ev = queue.Queue(), threading.Event()
+    stats = _stream_stats(1)
+    old = pluto._opener
+    pluto._opener = lambda path, mode: BoomFile()
+    try:
+        t = threading.Thread(target=pluto._stream_writer,
+                             args=(q, [tmp_path / "x.cs16"], stats, ev))
+        t.start()
+        q.put(b"data"); t.join(timeout=5)
+    finally:
+        pluto._opener = old
+    assert ev.is_set()
+    assert isinstance(stats["error"], OSError)
 
 
 # --- 4. Entry schema round-trip through the REAL front-end ---------------------

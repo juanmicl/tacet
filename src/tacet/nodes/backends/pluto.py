@@ -37,13 +37,18 @@ is deleted; the manifest append itself is front-end-owned and its
 failure path removes the same file set via the ``sidecar_path`` extra.
 
 Test seams: ``pluto._set_device_factory(callable)`` replaces the pyadi
-constructor and ``pluto._clock`` drives the rate guard; the test suite
-resets both in try/finally.
+constructor, ``pluto._clock`` drives the rate guard, and
+``pluto._opener`` stands in for the streaming writer's file opens; the
+test suite resets them in try/finally.
 """
 
+import errno
+import hashlib
 import json
 import math
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -67,6 +72,8 @@ SCAN_BUFFER_S = 0.3           # per-bin buffer (settle + averaging window)
 
 FM_DEFAULT_MHZ = 98.5         # coherence-cal default (FM broadcast carrier)
 FILE_EXT = ".cs16"
+
+STREAM_QUEUE_MAXSIZE = 8      # writer-thread queue bound (buffers in flight)
 
 SCENARIOS = {
     "coherence-cal": "dual-RX coherence calibration on an FM broadcast "
@@ -125,6 +132,8 @@ SCAN_SCENARIOS = frozenset({"coherence-cal"})
 _device_factory = None
 # Test seam: monotonic clock driving the rate guard.
 _clock = time.monotonic
+# Test seam: binary file opener for the streaming writer.
+_opener = open
 
 
 def _set_device_factory(factory) -> None:
@@ -315,6 +324,41 @@ def _discard(paths, sidecar: Path) -> None:
     for p in paths:
         Path(p).unlink(missing_ok=True)
     Path(sidecar).unlink(missing_ok=True)
+
+
+def _stream_writer(q, paths, stats, stop_event) -> None:
+    """Streaming writer thread body: append queued cs16 buffers to disk.
+
+    Consumes items from ``q`` until the ``None`` sentinel: bare
+    ``bytes`` is one channel, a tuple of ``bytes`` is all channels of
+    one ``rx()`` (entry i goes to ``paths[i]``). ``stats`` is
+    pre-initialized by the producer as ``{"bytes": [0] * len(paths),
+    "hashers": [hashlib.sha256() for each path], "error": None,
+    "items": 0}``; the writer updates bytes/sha256 incrementally per
+    buffer and counts one item per dequeued buffer (not per channel).
+    On the first ``OSError`` the exception is recorded, ``stop_event``
+    tells the producer to stop, and the loop exits without further
+    writes. Never raises: every opened file is closed in ``finally``.
+    """
+    files = []
+    try:
+        files = [_opener(p, "wb") for p in paths]
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            chunks = item if isinstance(item, tuple) else (item,)
+            for i, (f, data) in enumerate(zip(files, chunks)):
+                f.write(data)
+                stats["bytes"][i] += len(data)
+                stats["hashers"][i].update(data)
+            stats["items"] += 1
+    except OSError as exc:
+        stats["error"] = exc
+        stop_event.set()
+    finally:
+        for f in files:
+            f.close()
 
 
 def _write_sidecar(path: Path, ns, cfg: dict, achieved: float, ratio: float,
