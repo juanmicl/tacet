@@ -843,6 +843,163 @@ def test_stream_enospc_first_write_discards():
         assert not (session / "stream_000.cs16").exists()
 
 
+# --- 15. Stream failure taxonomy: interrupt / rx error / disk-full / drops ----
+
+
+def test_stream_interrupt_keeps_partial():
+    # duration 0 = "until Ctrl+C": the producer must NOT stop on its own
+    # (target 0 never trips the sample-count stop), so the KeyboardInterrupt
+    # injected at rx() call 3 is the stop. Call arithmetic: call 1 is the
+    # discarded warm-up, call 2 is the first streamed buffer, call 3 raises.
+    # An interrupt is a NORMAL end for a duration-0 stream: the partial is
+    # KEPT, with no "[stream partial: ...]" label.
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=0.0)
+    with _pluto_ctx(rx_fn=mono_rx_fn(fail_on_call=3,
+                                     fail_exc=KeyboardInterrupt())):
+        session = Path("data/signature_capture/20261010T000003Z")
+        session.mkdir(parents=True)
+        parts = pluto.capture_once(ns, session, 0)
+        assert parts is not None
+        base = session / "stream_000.cs16"
+        assert base.exists()
+        assert base.stat().st_size == 4 * BUF_MONO     # one streamed buffer
+        side = json.loads((session / "stream_000.json").read_text())
+        assert side["stop_reason"] == "interrupt"
+        assert side["duration_s"] > 0
+        assert side["duration_s"] == parts["duration_s"]
+        assert side["requested_duration_s"] == 0.0
+        assert side["drops"] == 0
+        assert parts["notes_warn"] == ""   # kept, no partial label
+
+
+def test_stream_rx_error_keeps_partial():
+    # call 1 = discarded warm-up; call 2 = first streamed buffer (hits
+    # disk); call 3 = rx() raises RuntimeError -> "rx_error". Bytes already
+    # on disk make it a KEPT partial. The zero-byte leg (failure on the
+    # very first producer read, call 2 overall) pins the boundary: no data
+    # -> the FULL file set is discarded and capture_once returns None.
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=0.0)
+    with _pluto_ctx(rx_fn=mono_rx_fn(fail_on_call=3,
+                                     fail_exc=RuntimeError("link died"))):
+        session = Path("data/signature_capture/20261010T000004Z")
+        session.mkdir(parents=True)
+        parts = pluto.capture_once(ns, session, 0)
+        assert parts is not None
+        base = session / "stream_000.cs16"
+        assert base.exists()
+        assert base.stat().st_size == 4 * BUF_MONO
+        side = json.loads((session / "stream_000.json").read_text())
+        assert side["stop_reason"] == "rx_error"
+        assert "stream partial: rx_error" in parts["notes_warn"]
+
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=0.0)
+    with _pluto_ctx(rx_fn=mono_rx_fn(fail_on_call=2,
+                                     fail_exc=RuntimeError("link died"))):
+        session = Path("data/signature_capture/20261010T000005Z")
+        session.mkdir(parents=True)
+        assert pluto.capture_once(ns, session, 0) is None
+        assert not (session / "stream_000.cs16").exists()
+        assert not (session / "stream_000.json").exists()
+
+
+def test_stream_enospc_midstream_keeps_partial():
+    # The writer's file accepts exactly 2 write() calls then raises
+    # ENOSPC; the first two writes are forwarded to the REAL file on disk
+    # so the kept partial is verified where it lands. The producer
+    # (duration 0, no target stop) keeps feeding until stop_event,
+    # "writer_stopped"/None maps to "disk_full" via stats["error"].errno,
+    # and the two buffers on disk are a KEPT partial whose sha256 covers
+    # exactly the bytes on disk.
+    import errno
+
+    class _RealThenFull:
+        """Forward the first 2 writes to the real file, then disk-full."""
+
+        def __init__(self, f):
+            self._f = f
+            self._left = 2
+
+        def write(self, data):
+            if self._left == 0:
+                raise OSError(errno.ENOSPC, "no space left on device")
+            self._left -= 1
+            self._f.write(data)
+
+        def close(self):
+            self._f.close()
+
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=0.0)
+    with _pluto_ctx(rx_fn=mono_rx_fn()):
+        session = Path("data/signature_capture/20261010T000006Z")
+        session.mkdir(parents=True)
+        old = pluto._opener
+        pluto._opener = lambda path, mode: _RealThenFull(open(path, mode))
+        try:
+            parts = pluto.capture_once(ns, session, 0)
+        finally:
+            pluto._opener = old
+        assert parts is not None
+        base = session / "stream_000.cs16"
+        assert base.exists()
+        assert base.stat().st_size == 2 * 4 * BUF_MONO
+        import hashlib
+        assert parts["channels"][0]["sha256"] == \
+            hashlib.sha256(base.read_bytes()).hexdigest()
+        side = json.loads((session / "stream_000.json").read_text())
+        assert side["stop_reason"] == "disk_full"
+        assert side["duration_s"] == parts["duration_s"]
+        assert side["duration_s"] == 2 * BUF_MONO / MONO_RATE
+        assert "stream partial: disk_full" in parts["notes_warn"]
+
+
+def test_stream_produce_counts_drops_without_blocking():
+    # Unit test of the producer loop (no threads, no real writer): the
+    # fake queue REJECTS exactly the first 3 puts (queue.Full) and
+    # accepts the rest. A drop costs neither the sample nor an extra
+    # rx(): 3 reads, 3 drops, target reached on read 3.
+    import queue
+    import threading
+
+    class _RejectFirst3:
+        def __init__(self):
+            self.rejects_left = 3
+            self.accepted = []
+
+        def put(self, item, block=True, timeout=None):
+            if self.rejects_left > 0:
+                self.rejects_left -= 1
+                raise queue.Full
+            self.accepted.append(item)
+
+    class _StubSdr:
+        def __init__(self):
+            self.calls = 0
+
+        def rx(self):
+            self.calls += 1
+            return np.zeros(BUF_MONO, dtype=np.complex64)
+
+    # Scripted clock (pluto._clock seam): wall_start + 2 reads per timed
+    # rx() + the final wall read = 8 calls; every window is 1 ms, so the
+    # early rate guard (ratio ~52) stays out of the way deterministically.
+    seq = iter([0.000, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007])
+    sdr, fake_q = _StubSdr(), _RejectFirst3()
+    ev = threading.Event()                     # real Event, never set
+    old_clock = pluto._clock
+    pluto._clock = lambda: next(seq)
+    try:
+        stats = pluto._stream_produce(sdr, fake_q, ev,
+                                      target=3 * BUF_MONO, rate=MONO_RATE)
+    finally:
+        pluto._clock = old_clock
+    assert stats["drops"] == 3
+    assert stats["stop_reason"] == "target"
+    assert stats["samples"] == 3 * BUF_MONO    # drops do not consume samples
+    assert sdr.calls == 3                      # a drop never triggers a re-read
+    assert stats["windows"] == [0.001, 0.001, 0.001]
+    assert not ev.is_set()                     # producer never sets the event
+
+
 if __name__ == "__main__":
     tests = [
         (name, fn)

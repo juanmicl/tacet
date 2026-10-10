@@ -399,7 +399,8 @@ def _stream_produce(sdr, q, stop_event, target: int, rate: int) -> dict:
       caller owns the ValueError);
     - ``KeyboardInterrupt`` from rx() -> ``"interrupt"``; any other
       rx() exception -> ``"rx_error"``;
-    - ``samples >= target`` -> ``"target"``.
+    - ``samples >= target`` (only judged when ``target > 0``: duration 0
+      streams until Ctrl+C, never by sample count) -> ``"target"``.
 
     Each iteration converts the fresh buffer via ``_to_iq_bytes`` and
     enqueues it non-blocking (mono = bare bytes); ``queue.Full`` counts
@@ -445,7 +446,7 @@ def _stream_produce(sdr, q, stop_event, target: int, rate: int) -> dict:
             stop_reason = "writer_stopped"
             break
         samples += len(buf)
-        if samples >= target:
+        if target > 0 and samples >= target:
             stop_reason = "target"
             break
     elapsed = sum(windows)
