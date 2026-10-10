@@ -281,6 +281,8 @@ def entry_parts(ns, path: str, sha256, warn: str = "") -> dict:
     ``_ch1``/``_ch2`` pair. ``sha256`` is one hash (mono, or a
     placeholder for every channel in dry-runs) or a per-channel list.
     ``warn`` is the warning suffix (rate/byte-count) for operator_notes.
+    An explicit ``--protocol`` on the parsed args overrides the
+    scenario's default classification.
     """
     cfg = SCENARIO_CONFIG[ns.scenario]
     center_hz = float(ns.freq_mhz) * 1e6
@@ -293,7 +295,7 @@ def entry_parts(ns, path: str, sha256, warn: str = "") -> dict:
         gain["rx2_db"] = float(ns.gain_db)
     return {
         "device": "pluto_plus",
-        "protocol": cfg["protocol"],
+        "protocol": getattr(ns, "protocol", None) or cfg["protocol"],
         "purpose": cfg["purpose"],
         "center_freq_hz": center_hz,
         "sample_rate_sps": float(cfg["rate"]),

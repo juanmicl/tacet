@@ -45,6 +45,16 @@ build_entry = hackrf.build_entry
 # SCENARIOS registries.
 BACKENDS = {"hackrf": hackrf, "pluto": pluto}
 
+# Stream sessions are open-ended (duration 0 = until Ctrl+C) and have no
+# byte estimate, so they get a fixed free-disk floor instead of the 2x
+# estimate: ~2 minutes of headroom at the 20 Msps ~80 MB/s cs16 rate.
+MIN_FREE_BYTES = 10 * 1024**3
+
+
+def _disk_free(path: Path) -> int:
+    """Free bytes at ``path`` (seam: tests pin this for the precheck)."""
+    return shutil.disk_usage(str(path)).free
+
 
 def _session_root(backend, scenario: str) -> Path:
     """data/<subdir> session root for a scenario.
@@ -84,6 +94,9 @@ def assemble_entry(parts: dict, ns, session_dir: Path, index: int) -> dict:
     dir, duration, and governance defaults. ``parts`` carries the
     backend fragments: device, protocol, purpose, center frequency,
     sample rate, format, band, channels (+sha256), gain, and extras.
+    A ``duration_s`` in ``parts`` (the stream backend's byte-derived
+    value) wins over ``ns.duration_s``; the buffered scenarios do not
+    set it and keep the requested duration.
 
     ns attributes read: scenario, duration_s, notes, antenna, label,
     condition, distance_m, environment, los, contributor — plus the
@@ -99,7 +112,7 @@ def assemble_entry(parts: dict, ns, session_dir: Path, index: int) -> dict:
         "center_freq_hz": parts["center_freq_hz"],
         "sample_rate_sps": parts["sample_rate_sps"],
         "format": parts["format"],
-        "duration_s": float(ns.duration_s),
+        "duration_s": float(parts.get("duration_s", ns.duration_s)),
         "channels": parts["channels"],
         "antenna": ns.antenna,
         "operator_notes": ns.notes + parts.get("notes_warn", ""),
@@ -166,7 +179,15 @@ def main(argv=None) -> int:
         help="pluto coherence-cal: scan 88-108 MHz for the strongest FM "
              "carrier before the capture",
     )
-    parser.add_argument("--duration-s", type=float, default=5.0)
+    parser.add_argument(
+        "--duration-s", type=float, default=None,
+        help="capture seconds (default: 5.0; stream: 0 = until Ctrl+C)")
+    parser.add_argument(
+        "--protocol", default=None,
+        choices=["elrs", "dji_o4", "dji_o3", "analog_fpv", "fm_carrier",
+                 "dvbt", "noise", "other"],
+        help="override the backend's default protocol classification "
+             "(manifest v2)")
     parser.add_argument("--lna", type=int, default=32)
     parser.add_argument("--vga", type=int, default=32)
     parser.add_argument(
@@ -233,6 +254,13 @@ def main(argv=None) -> int:
         print(f"error: scenario '{args.scenario}' is not supported by "
               f"device '{args.device}'", file=sys.stderr)
         return 2
+
+    # Duration default: resolved per scenario BEFORE validate (so every
+    # backend sees a concrete float). The open-ended stream runs until
+    # Ctrl+C (0) unless told otherwise; every other scenario keeps its
+    # 5.0 s bench default.
+    if args.duration_s is None:
+        args.duration_s = 0.0 if args.scenario == "stream" else 5.0
 
     # Validation first.
     try:
@@ -310,10 +338,32 @@ def main(argv=None) -> int:
         print(f"insufficient disk: need ~{est_bytes/1e6:.0f} MB, "
               f"free {free/1e6:.0f} MB", file=sys.stderr)
         return 2
+    # Stream-only floor (after the estimate check, which is trivially
+    # satisfied at duration 0): an open-ended session has no byte
+    # estimate, so demand the fixed 10 GiB headroom before starting.
+    if args.scenario == "stream":
+        stream_free = _disk_free(root)
+        if stream_free < MIN_FREE_BYTES:
+            print(f"error: insufficient disk for stream (need "
+                  f"{MIN_FREE_BYTES / 2**30:g} GiB free, have "
+                  f"{stream_free / 2**30:.2f} GiB)", file=sys.stderr)
+            return 2
     session_dir = (
         _session_root(backend, args.scenario)
         / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-    session_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if args.scenario == "stream":
+            # Session collision guard: a same-second rerun must never
+            # silently merge into an existing (possibly still-live)
+            # stream session — exist_ok=False turns the collision into
+            # the OSError guard below.
+            session_dir.mkdir(parents=True)
+        else:
+            session_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        print(f"error: session dir already exists: {session_dir}",
+              file=sys.stderr)
+        return 2
     try:
         # Generic backend contract: an optional scan() resolves the
         # center for scan scenarios before the capture step.

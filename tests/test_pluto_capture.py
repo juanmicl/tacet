@@ -1000,6 +1000,162 @@ def test_stream_produce_counts_drops_without_blocking():
     assert not ev.is_set()                     # producer never sets the event
 
 
+# --- 16. Stream front-end: duration default, protocol flag, precheck,
+# ---     session collision guard ---------------------------------------------
+
+
+STREAM_ARGS = ["stream", "--device", "pluto", "--freq-mhz", "5196",
+               "--gain-db", "30", "--label", "dji_o4",
+               "--condition", "tx_off"]
+
+
+def _paced_rx(sdr):
+    # 50 ms per 2**20-sample buffer (~21 Msps requested 20 Msps): the
+    # early rate guard stays out of the way and the writer thread (4 MiB
+    # sha256+write per buffer) always keeps up, so drops == 0 and the
+    # byte-derived duration is deterministic.
+    time.sleep(0.05)
+    return np.zeros(BUF_MONO, dtype=np.complex64)
+
+
+def _roomy_disk():
+    """_disk_free stand-in reporting 100 GiB free (hermetic rc-0 runs)."""
+    return lambda path: capture.MIN_FREE_BYTES * 10
+
+
+def test_assemble_entry_prefers_parts_duration():
+    # The stream backend derives duration_s from the bytes on disk; that
+    # value must win over ns.duration_s (0.0 for an until-Ctrl+C stream).
+    ns = SimpleNamespace(
+        scenario="stream", freq_mhz=5196.0, duration_s=0.0, gain_db=30.0,
+        uri="ip:fake", notes="", antenna="dual-band 2.4/5.8 SMA",
+        label="dji_o4", condition="tx_off", distance_m=None,
+        environment="indoor_bench", los=None, contributor="juanmicl",
+        elrs_profile=None, power=None)
+    minimal_parts = pluto.entry_parts(ns, "data/x/stream_000.cs16",
+                                      "(dry-run)")
+    entry = capture.assemble_entry({**minimal_parts, "duration_s": 3.5},
+                                   ns, Path("data/x/20261010T000003Z"), 0)
+    assert entry["duration_s"] == 3.5
+    # Fallback leg: parts without duration_s keep the ns value (the
+    # buffered scenarios' behaviour, unchanged).
+    entry = capture.assemble_entry(dict(minimal_parts), ns,
+                                   Path("data/x/20261010T000003Z"), 0)
+    assert entry["duration_s"] == 0.0
+
+
+def test_duration_default_resolves_by_scenario():
+    # --duration-s omitted: stream defaults to 0.0 (until Ctrl+C); every
+    # other scenario keeps the 5.0 s bench default. Pinned via dry-run
+    # entries (no device, no files).
+    with _fake_repo_only():
+        rc, out, err = _run_main(STREAM_ARGS + ["--dry-run"])
+        assert rc == 0, (out, err)
+        entry = json.loads(out[out.index("{"):])
+        assert entry["duration_s"] == 0.0
+
+    with _fake_repo_only():
+        rc, out, err = _run_main(
+            ["o4-capture", "--device", "pluto", "--freq-mhz", "5800",
+             "--gain-db", "30", "--label", "dji_o4", "--condition",
+             "bench", "--dry-run"])
+        assert rc == 0, (out, err)
+        entry = json.loads(out[out.index("{"):])
+        assert entry["duration_s"] == 5.0
+
+
+def test_stream_main_full_path_rc0():
+    # duration 1.0 s through the REAL front-end: main creates the session
+    # dir, the manifest lands, and the entry's duration_s is the
+    # byte-derived one (> 0.9), not a value parroted from the args.
+    with _pluto_ctx(rx_fn=_paced_rx, stamp="20261010T000007Z") as ctx:
+        with mock.patch.object(capture, "_disk_free", _roomy_disk()):
+            rc, out, err = _run_main(STREAM_ARGS + [
+                "--duration-s", "1.0", "--repo-root", str(ctx.tmp)])
+        assert rc == 0, (out, err)
+        doc = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+        entry = doc["recordings"][-1]
+        assert entry["duration_s"] > 0.9
+        assert Path(entry["channels"][0]["path"]).exists()
+        assert entry["device"] == "pluto_plus"
+
+
+def test_stream_main_interrupt_rc0():
+    # duration 0 = "until Ctrl+C": the factory scripts KI on rx() call 3
+    # (call 1 warm-up, call 2 first streamed buffer). The backend catches
+    # the interrupt internally and returns parts, so main appends the
+    # manifest entry and exits 0 — never the front-end's 130 path.
+    with _pluto_ctx(rx_fn=mono_rx_fn(fail_on_call=3,
+                                     fail_exc=KeyboardInterrupt()),
+                    stamp="20261010T000009Z") as ctx:
+        with mock.patch.object(capture, "_disk_free", _roomy_disk()):
+            rc, out, err = _run_main(STREAM_ARGS + [
+                "--duration-s", "0.0", "--repo-root", str(ctx.tmp)])
+        assert rc == 0, (out, err)
+        doc = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+        entry = doc["recordings"][-1]
+        assert entry["duration_s"] > 0          # schema: exclusiveMinimum 0
+        assert Path(entry["channels"][0]["path"]).exists()
+
+
+def test_stream_main_rejects_existing_session_dir():
+    # The collision guard fires at the mkdir site, BEFORE any device
+    # open: a factory that records construction must never be called and
+    # the error must name the existing session dir (rc 2, no traceback).
+    stamp = "20261010T000010Z"
+    with _pluto_ctx(rx_fn=mono_rx_fn(), stamp=stamp) as ctx:
+        (Path("data/signature_capture") / stamp).mkdir(parents=True)
+
+        def boom(uri):
+            ctx.made.append(uri)
+            raise AssertionError("device must not be constructed")
+
+        pluto._set_device_factory(boom)
+        try:
+            rc, out, err = _run_main(STREAM_ARGS + [
+                "--duration-s", "0.0", "--repo-root", str(ctx.tmp)])
+        finally:
+            pluto._set_device_factory(None)
+        assert rc == 2
+        assert "session dir already exists" in err
+        assert "Traceback" not in err
+        assert ctx.made == []                   # guard fired pre-open
+        assert not Path("manifest.json").exists()
+
+
+def test_stream_precheck_refuses_small_disk():
+    # The stream-only 10 GiB floor (capture._disk_free seam pinned to 0)
+    # refuses before the session dir or the device exist.
+    assert capture.MIN_FREE_BYTES == 10 * 1024**3
+    with _pluto_ctx(rx_fn=mono_rx_fn(), stamp="20261010T000011Z") as ctx:
+        with mock.patch.object(capture, "_disk_free", lambda path: 0):
+            rc, out, err = _run_main(STREAM_ARGS + [
+                "--duration-s", "0.0", "--repo-root", str(ctx.tmp)])
+        assert rc == 2
+        assert "insufficient disk" in err
+        assert "Traceback" not in err
+        assert ctx.made == []                   # device never opened
+        assert list(Path("data").rglob("*")) == []   # no session dir
+
+
+def test_protocol_flag_and_fallback():
+    # Dry-run (no device): --protocol overrides the scenario default;
+    # without it, stream falls back to its SCENARIO_CONFIG protocol.
+    with _fake_repo_only():
+        rc, out, err = _run_main(STREAM_ARGS + [
+            "--dry-run", "--duration-s", "5.0", "--protocol", "dji_o4"])
+        assert rc == 0, (out, err)
+        entry = json.loads(out[out.index("{"):])
+        assert entry["protocol"] == "dji_o4"
+
+    with _fake_repo_only():
+        rc, out, err = _run_main(STREAM_ARGS + [
+            "--dry-run", "--duration-s", "5.0"])
+        assert rc == 0, (out, err)
+        entry = json.loads(out[out.index("{"):])
+        assert entry["protocol"] == "other"
+
+
 if __name__ == "__main__":
     tests = [
         (name, fn)
