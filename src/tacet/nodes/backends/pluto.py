@@ -174,7 +174,22 @@ def bytes_per_second(scenario: str) -> int:
     capture actually writes, not the worst case across scenarios.
     """
     cfg = SCENARIO_CONFIG[scenario]
+    # Stays config-based: a conservative overestimate for the front-end's
+    # 2x headroom check (the --rate-msps override only lowers the rate).
     return BYTES_PER_SAMPLE * cfg["rate"] * (2 if cfg["dual"] else 1)
+
+
+def effective_rate(ns) -> int:
+    """Sample rate for the capture: --rate-msps override or the scenario
+    default. The AD9361 programs the nearest realizable rate, so a
+    requested 5.0 may run at 5.12 Msps; the rate guard compares achieved
+    against the requested rate and only the 0.90 floor gates, a small
+    round-up reads as ratio > 1 and is harmless.
+    """
+    override = getattr(ns, "rate_msps", None)
+    if override is None:
+        return int(SCENARIO_CONFIG[ns.scenario]["rate"])
+    return int(round(override * 1e6))
 
 
 def validate(args) -> None:
@@ -203,6 +218,13 @@ def validate(args) -> None:
         if not 1.0 <= args.duration_s <= limit:
             raise ValueError(f"--duration-s must be 1-{limit:g} s for "
                              f"{args.scenario}, got {args.duration_s}")
+    rate_msps = getattr(args, "rate_msps", None)
+    if rate_msps is not None:
+        if args.scenario != "stream":
+            raise ValueError("--rate-msps applies to stream only")
+        if not 2.083 <= rate_msps <= 61.44:
+            raise ValueError(f"--rate-msps must be 2.083-61.44 Msps (AD9361 "
+                             f"realizable range), got {rate_msps}")
     if (args.lna, args.vga) != (32, 32):
         raise ValueError(
             "--lna/--vga are HackRF flags; set the Pluto+ gain with "
@@ -303,7 +325,7 @@ def entry_parts(ns, path: str, sha256, warn: str = "") -> dict:
         "protocol": getattr(ns, "protocol", None) or cfg["protocol"],
         "purpose": cfg["purpose"],
         "center_freq_hz": center_hz,
-        "sample_rate_sps": float(cfg["rate"]),
+        "sample_rate_sps": float(effective_rate(ns)),
         "format": "cs16",
         "band": band_for_freq_hz(center_hz),
         "channels": channels,
@@ -532,9 +554,10 @@ def _write_sidecar(path: Path, ns, cfg: dict, achieved: float, ratio: float,
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
 
-def _write_stream_sidecar(path: Path, ns, cfg: dict, achieved: float,
-                          ratio: float, wall_s: float, stop_reason: str,
-                          drops: int, buffers_written: int,
+def _write_stream_sidecar(path: Path, ns, cfg: dict, rate: int,
+                          achieved: float, ratio: float, wall_s: float,
+                          stop_reason: str, drops: int,
+                          buffers_written: int,
                           bytes_per_ch: list, shas: list) -> None:
     """Stream-capture sidecar JSON: rate evidence plus stop forensics.
 
@@ -542,13 +565,15 @@ def _write_stream_sidecar(path: Path, ns, cfg: dict, achieved: float,
     ended (``stop_reason``), how many buffers the writer drained, how
     many buffers were dropped by the bounded queue, the byte-derived
     duration, and the free disk space at write time (next run's
-    headroom evidence for the 20 Msps ~80 MB/s stream).
+    headroom evidence for the 20 Msps ~80 MB/s stream). ``rate`` is the
+    effective capture rate (``effective_rate(ns)``), not the scenario
+    default, so an override is what the evidence records.
     """
     doc = {
         "device": "pluto_plus",
         "scenario": ns.scenario,
         "uri": ns.uri,
-        "requested_rate_sps": float(cfg["rate"]),
+        "requested_rate_sps": float(rate),
         "achieved_rate_sps": float(achieved),
         "rate_ratio": float(ratio),
         "rate_guard_min_ratio": RATE_GUARD_MIN_RATIO,
@@ -560,7 +585,7 @@ def _write_stream_sidecar(path: Path, ns, cfg: dict, achieved: float,
         "bytes_per_channel": [int(b) for b in bytes_per_ch],
         "samples_per_channel": int(bytes_per_ch[0]) // BYTES_PER_SAMPLE,
         "duration_s": (float(bytes_per_ch[0])
-                       / (BYTES_PER_SAMPLE * cfg["rate"])),
+                       / (BYTES_PER_SAMPLE * rate)),
         "dual": bool(cfg["dual"]),
         "gain_db": float(ns.gain_db),
         "sha256": list(shas),
@@ -594,7 +619,7 @@ def _stream_once(ns, session_dir: Path, index: int) -> dict | None:
     prune session dirs — the front-end owns those.
     """
     cfg = SCENARIO_CONFIG[ns.scenario]
-    rate, dual = cfg["rate"], cfg["dual"]
+    rate, dual = effective_rate(ns), cfg["dual"]
     center_hz = float(ns.freq_mhz) * 1e6
     target = int(round(ns.duration_s * rate))
     base = Path(session_dir) / f"{ns.scenario}_{index:03d}{FILE_EXT}"
@@ -695,7 +720,7 @@ def _stream_once(ns, session_dir: Path, index: int) -> dict | None:
             warn += f" [stream drops: {result['drops']}]"
 
         shas = [h.hexdigest() for h in stats["hashers"]]
-        _write_stream_sidecar(sidecar, ns, cfg, result["achieved"],
+        _write_stream_sidecar(sidecar, ns, cfg, rate, result["achieved"],
                               result["ratio"], result["wall_s"],
                               stop_reason, result["drops"], stats["items"],
                               stats["bytes"], shas)
@@ -924,7 +949,8 @@ def print_plan(ns, rel_path: str) -> None:
     channels = ", ".join(str(p) for p in
                          _channel_paths(Path(rel_path), cfg["dual"]))
     print(f"pluto plan (dry-run): uri={ns.uri} "
-          f"center={float(ns.freq_mhz):g} MHz rate={cfg['rate']/1e6:g} Msps "
+          f"center={float(ns.freq_mhz):g} MHz "
+          f"rate={effective_rate(ns)/1e6:g} Msps "
           f"gain={float(ns.gain_db):g} dB dual={cfg['dual']} "
           f"duration={float(ns.duration_s):g} s")
     print(f"channels: {channels}")

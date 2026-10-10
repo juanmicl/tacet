@@ -282,11 +282,12 @@ def test_open_pluto_write_order():
 
 
 def make_ns(freq_mhz=5800.0, duration_s=1.0, gain_db=30.0,
-            scenario="o4-capture", uri="ip:fake", notes=""):
+            scenario="o4-capture", uri="ip:fake", notes="",
+            rate_msps=None):
     return SimpleNamespace(freq_mhz=freq_mhz, duration_s=duration_s,
                            gain_db=gain_db, lna=32, vga=32,
                            scenario=scenario, scan_fm=False,
-                           uri=uri, notes=notes)
+                           uri=uri, notes=notes, rate_msps=rate_msps)
 
 
 def test_validate_envelope_pluto():
@@ -341,6 +342,36 @@ def test_validate_o4_capture_still_capped():
     import pytest
     with pytest.raises(ValueError, match="1-15"):
         pluto.validate(make_ns(scenario="o4-capture", duration_s=16.0))
+
+
+# --- 3d. stream --rate-msps override --------------------------------------------
+
+
+def test_validate_stream_rate_msps():
+    # 5.0 Msps sits inside the AD9361 realizable range: pass.
+    pluto.validate(make_ns(scenario="stream", duration_s=1.0,
+                           rate_msps=5.0))
+    for bad in (1.0, 100.0):
+        try:
+            pluto.validate(make_ns(scenario="stream", duration_s=1.0,
+                                   rate_msps=bad))
+            raise AssertionError(f"must reject --rate-msps {bad}")
+        except ValueError as exc:
+            assert "2.083-61.44" in str(exc)
+    # The override is stream-only by design.
+    try:
+        pluto.validate(make_ns(scenario="o4-capture", duration_s=1.0,
+                               rate_msps=5.0))
+        raise AssertionError("must reject --rate-msps off stream")
+    except ValueError as exc:
+        assert "applies to stream only" in str(exc)
+
+
+def test_effective_rate_override_and_default():
+    # No override: the scenario default; 2.5 Msps: rounded to an int sps.
+    assert pluto.effective_rate(make_ns(scenario="stream")) == 20_000_000
+    assert pluto.effective_rate(
+        make_ns(scenario="stream", rate_msps=2.5)) == 2_500_000
 
 
 def test_to_iq_bytes_matches_write_cs16(tmp_path):
@@ -810,6 +841,29 @@ def test_stream_target_stop_full_path():
         assert side["stop_reason"] == "target"
         assert side["drops"] == 0 and side["requested_duration_s"] == 1.0
         assert side["duration_s"] == parts["duration_s"]
+
+
+def test_stream_reduced_rate_full_path():
+    # --rate-msps 2.5: target = 2.5e6 samples -> ceil(2.5e6 / 2**20) = 3
+    # buffers. The device open must see sample_rate 2_500_000, and the
+    # entry/sidecar must record the override (not the 20 Msps scenario
+    # default). Real clock: the sub-ms rx() windows give ratio >> 0.9,
+    # so the early rate guard stays out of the way.
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=1.0,
+                 rate_msps=2.5)
+    with _pluto_ctx(rx_fn=mono_rx_fn()) as ctx:
+        session = Path("data/signature_capture/20261010T000013Z")
+        session.mkdir(parents=True)
+        parts = pluto.capture_once(ns, session, 0)
+        assert parts is not None
+        assert parts["sample_rate_sps"] == 2_500_000.0
+        assert ("sample_rate", 2_500_000) in ctx.made[0]._writes
+        base = session / "stream_000.cs16"
+        assert base.exists()
+        assert base.stat().st_size == 4 * 3 * BUF_MONO   # stop at 3 buffers
+        side = json.loads((session / "stream_000.json").read_text())
+        assert side["requested_rate_sps"] == 2_500_000.0
+        assert side["stop_reason"] == "target"
 
 
 def test_stream_early_rate_guard_zero_orphan():
@@ -1315,6 +1369,18 @@ def test_protocol_flag_and_fallback():
         assert rc == 0, (out, err)
         entry = json.loads(out[out.index("{"):])
         assert entry["protocol"] == "other"
+
+
+def test_stream_rate_msps_dry_run():
+    # --dry-run --rate-msps 5: the printed entry carries the override
+    # (5 Msps instead of the 20 Msps scenario default); no device, no
+    # files.
+    with _fake_repo_only():
+        rc, out, err = _run_main(STREAM_ARGS + [
+            "--dry-run", "--duration-s", "5.0", "--rate-msps", "5"])
+        assert rc == 0, (out, err)
+        entry = json.loads(out[out.index("{"):])
+        assert entry["sample_rate_sps"] == 5_000_000.0
 
 
 if __name__ == "__main__":

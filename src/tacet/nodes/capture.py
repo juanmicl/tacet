@@ -167,6 +167,12 @@ def main(argv=None) -> int:
              "default 2440 for elrs-bench, 98.5 for pluto coherence-cal)",
     )
     parser.add_argument(
+        "--rate-msps", type=float, default=None,
+        help="pluto stream: override the scenario sample rate in Msps "
+             "(the device rounds to the nearest realizable AD9361 rate; "
+             "range 2.083-61.44)",
+    )
+    parser.add_argument(
         "--uri", default="ip:192.168.2.1",
         help="Pluto+ URI (default: ip:192.168.2.1)",
     )
