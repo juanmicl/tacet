@@ -1371,6 +1371,26 @@ def test_protocol_flag_and_fallback():
         assert entry["protocol"] == "other"
 
 
+def test_stream_buffer_scales_for_reduced_rate():
+    # 2.5 Msps x STREAM_BUFFER_S (4.0 s) = 10e6 samples -> capped at
+    # 2**21 (fill time ~1 s; bigger buffers dropped the link, see the
+    # STREAM_BUFFER_MAX comment). The sized buffer amortizes the fixed
+    # per-transfer overhead (2026-10-10 bench: ~0.13 s gigabit / ~0.23 s
+    # USB per buffer) so the rate-guard ratio stays as high as the
+    # transport allows. Non-stream scenarios keep the 2**20 mono default
+    # (pinned by test_open_pluto_write_order).
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=1.0,
+                 rate_msps=2.5)
+    with _pluto_ctx(rx_fn=mono_rx_fn()) as ctx:
+        session = Path("data/signature_capture/20261010T000014Z")
+        session.mkdir(parents=True)
+        parts = pluto.capture_once(ns, session, 0)
+        assert parts is not None
+        assert ("rx_buffer_size", 2 ** 21) in ctx.made[0]._writes
+        side = json.loads((session / "stream_000.json").read_text())
+        assert side["stop_reason"] == "target"
+
+
 def test_stream_rate_msps_dry_run():
     # --dry-run --rate-msps 5: the printed entry carries the override
     # (5 Msps instead of the 20 Msps scenario default); no device, no

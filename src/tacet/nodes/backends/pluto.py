@@ -75,6 +75,22 @@ BYTES_PER_SAMPLE = 4          # cs16: 2 bytes I + 2 bytes Q per sample
 RATE_GUARD_MIN_RATIO = 0.90   # below 90% of the requested rate -> guard
 MIN_RATE_WINDOWS = 3          # rate estimated over >= 3 timed windows
 MONO_BUFFER_SAMPLES = 2 ** 20       # ~52 ms per rx() at 20 Msps
+STREAM_BUFFER_S = 4.0               # per-rx() seconds at reduced --rate-msps:
+                                    # amortizes the fixed per-transfer
+                                    # overhead measured on 2026-10-10
+                                    # (~0.13 s gigabit, ~0.23 s USB gadget,
+                                    # size-independent over 1.7-4.2 MB
+                                    # buffers); a 4 s buffer keeps the rate
+                                    # guard ratio >= 92% on both transports.
+                                    # Stop latency (Ctrl+C during rx()) grows
+                                    # to one buffer at reduced rates.
+STREAM_BUFFER_MAX = 2 ** 21         # cap the stream buffer: its fill time
+                                    # must stay around 1 s or below (at
+                                    # 2**23 the 3.3 s silent fill dropped
+                                    # the link with errno 110 on BOTH
+                                    # transports, 2026-10-10); 2**21 keeps
+                                    # every rate <= 8 Msps inside that
+                                    # window.
 
 TX_MUTE_DB = -89.75           # both TX channels muted FIRST (receive-only)
 
@@ -97,7 +113,8 @@ SCENARIOS = {
                "(single RX)",
     "stream": "continuous signature capture from a fixed center frequency, "
               "streamed to disk buffer by buffer (duration 0 = until "
-              "Ctrl+C; needs the gigabit Ethernet link at 20 Msps)",
+              "Ctrl+C; 20 Msps needs gigabit Ethernet, --rate-msps to "
+              "trade bandwidth for headroom)",
 }
 
 # Scenario-defined configuration: sample rate, RX channel count, protocol,
@@ -266,17 +283,20 @@ def build_center_hz(scenario: str, ns) -> float:
 
 
 def open_pluto(uri: str, center_hz: float, gain_db: float, sample_rate: int,
-               dual: bool):
+               dual: bool, buffer_samples: int | None = None):
     """Open and configure the AD9361 for one capture (pinned order).
 
     RECEIVE ONLY: both TX channels are muted at -89.75 dB FIRST, the TX
-    buffers are never touched and tx() is never called.
+    buffers are never touched and tx() is never called. The buffer size
+    defaults to the scenario convention (1 s dual, 2**20 mono); the
+    streaming path passes its own sized buffer.
     """
     sdr = _make_device(uri)
     channels = [0, 1] if dual else [0]
     # ~1 s per rx() in dual coherence mode; the widest sane mono chunk
     # (~52 ms at 20 Msps) for signature captures.
-    buffer_size = int(sample_rate) if dual else MONO_BUFFER_SAMPLES
+    buffer_size = buffer_samples if buffer_samples is not None else (
+        int(sample_rate) if dual else MONO_BUFFER_SAMPLES)
     # --- pinned pyadi write order (do not reorder) ----------------------
     sdr.tx_hardwaregain_chan0 = TX_MUTE_DB      # RECEIVE ONLY: mute TX first
     sdr.tx_hardwaregain_chan1 = TX_MUTE_DB
@@ -622,12 +642,18 @@ def _stream_once(ns, session_dir: Path, index: int) -> dict | None:
     rate, dual = effective_rate(ns), cfg["dual"]
     center_hz = float(ns.freq_mhz) * 1e6
     target = int(round(ns.duration_s * rate))
+    # Sized buffer for reduced rates: the per-transfer overhead (measured
+    # 2026-10-10 at ~0.13 s gigabit / ~0.23 s USB, constant per buffer over
+    # 1.7-4.2 MB) otherwise eats the rate-guard ratio as --rate-msps drops.
+    buffer_samples = min(STREAM_BUFFER_MAX,
+                         max(MONO_BUFFER_SAMPLES, int(rate * STREAM_BUFFER_S)))
     base = Path(session_dir) / f"{ns.scenario}_{index:03d}{FILE_EXT}"
     paths = _channel_paths(base, dual)
     sidecar = base.with_suffix(".json")
 
     try:
-        sdr = open_pluto(ns.uri, center_hz, ns.gain_db, rate, dual)
+        sdr = open_pluto(ns.uri, center_hz, ns.gain_db, rate, dual,
+                         buffer_samples)
     except KeyboardInterrupt:
         raise
     except Exception as exc:
