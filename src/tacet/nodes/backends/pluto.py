@@ -30,6 +30,17 @@ in the entry's operator_notes.
 Sidecars: the Pluto+ backend writes one JSON sidecar per capture
 (``<base>.json`` with the rate-guard evidence and sha256s); hackrf's
 sidecars are plain-text ``.log`` files — different formats by design.
+The ``stream`` scenario writes a richer sidecar (``_write_stream_sidecar``)
+that additionally records the stop reason, drop count and wall clock.
+
+Stream capture: ``capture_once`` dispatches the ``stream`` scenario to
+``_stream_once`` — per-buffer int16 conversion in the rx loop with
+incremental writes on a writer thread (``_stream_writer``), so RAM stays
+flat regardless of duration. Partials are KEPT and flagged in
+``operator_notes`` (``[stream partial: <reason>]``) instead of the
+buffered path's all-or-nothing semantics; a capture that produced zero
+bytes, or that fails the early rate guard, still removes the FULL file
+set (zero-orphan).
 
 Zero-orphan: on any failure (device error, KeyboardInterrupt, channel
 write error) the capture's FULL file set — channel files plus sidecar —
@@ -47,6 +58,7 @@ import hashlib
 import json
 import math
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -89,14 +101,14 @@ SCENARIOS = {
 
 # Scenario-defined configuration: sample rate, RX channel count, protocol,
 # purpose, duration envelope, and the rf_chain note that goes into
-# operator_notes. Duration caps are RAM-bound, not disk-bound: pyadi rx()
-# delivers complex128 (16 B/sample) and capture_once accumulates ALL
-# buffers before one concatenate (~2x peak), so dual 2.56 Msps costs
-# ~40 MB of RAM per recorded second and 20 Msps mono ~320 MB/s. The
-# planned follow-up that removes these caps is per-buffer int16
-# conversion with incremental channel-file writes inside the rx loop
-# (keeping the full-file-set zero-orphan semantics); "stream" carries
-# the uncapped envelope for that follow-up.
+# operator_notes. Duration caps for the buffered scenarios are RAM-bound,
+# not disk-bound: pyadi rx() delivers complex128 (16 B/sample) and the
+# buffered capture_once accumulates ALL buffers before one concatenate
+# (~2x peak), so dual 2.56 Msps costs ~40 MB of RAM per recorded second
+# and 20 Msps mono ~320 MB/s. The "stream" scenario removes those caps:
+# per-buffer int16 conversion with incremental channel-file writes on the
+# writer thread (_stream_once), keeping the full-file-set zero-orphan
+# semantics; its envelope is uncapped (duration 0 = until Ctrl+C).
 SCENARIO_CONFIG = {
     "coherence-cal": {
         "rate": 2_560_000, "dual": True, "protocol": "fm_carrier",
@@ -371,6 +383,98 @@ def _stream_writer(q, paths, stats, stop_event) -> None:
                     stop_event.set()
 
 
+def _stream_produce(sdr, q, stop_event, target: int, rate: int) -> dict:
+    """Producer half of the stream capture: rx() -> convert -> enqueue.
+
+    Runs in the caller's thread until the first stop condition and then
+    returns (it never raises for rx() failures):
+
+    - ``stop_event`` already set at the top of an iteration -> ``None``
+      reason (the writer died before anything was labeled); set at the
+      bottom, after the enqueue -> ``"writer_stopped"``;
+    - the early rate guard, judged once after the first
+      ``MIN_RATE_WINDOWS`` timed windows: achieved rate (timed samples
+      over timed seconds) below ``RATE_GUARD_MIN_RATIO`` of the requested
+      rate -> ``"early_rate_guard"`` (mono scenarios always abort — the
+      caller owns the ValueError);
+    - ``KeyboardInterrupt`` from rx() -> ``"interrupt"``; any other
+      rx() exception -> ``"rx_error"``;
+    - ``samples >= target`` -> ``"target"``.
+
+    Each iteration converts the fresh buffer via ``_to_iq_bytes`` and
+    enqueues it non-blocking (mono = bare bytes); ``queue.Full`` counts
+    a drop and keeps going — the writer keeps up or the sidecar records
+    the shortfall. Warm-up is the caller's job. Returns ``stop_reason``,
+    ``drops``, ``samples``, ``windows`` (per-rx() wall durations),
+    ``wall_s`` plus the achieved-rate evidence (``achieved``/``ratio``)
+    the caller needs for the guard message and the sidecar.
+    """
+    windows = []
+    drops = 0
+    samples = 0           # device reads; updated after the enqueue step
+    window_samples = 0    # timed samples inside the windows (guard math)
+    wall_start = _clock()
+    stop_reason = None
+    while True:
+        if stop_event.is_set():
+            break
+        try:
+            t0 = _clock()
+            buf = sdr.rx()
+            windows.append(_clock() - t0)
+        except KeyboardInterrupt:
+            stop_reason = "interrupt"
+            break
+        except Exception:
+            stop_reason = "rx_error"
+            break
+        window_samples += len(buf)
+        if len(windows) == MIN_RATE_WINDOWS:
+            elapsed = sum(windows)
+            achieved = (window_samples / elapsed if elapsed > 0
+                        else math.inf)
+            if achieved / rate < RATE_GUARD_MIN_RATIO:
+                stop_reason = "early_rate_guard"
+                break
+        item = _to_iq_bytes(buf)
+        try:
+            q.put(item, block=False)
+        except queue.Full:
+            drops += 1
+        if stop_event.is_set():
+            stop_reason = "writer_stopped"
+            break
+        samples += len(buf)
+        if samples >= target:
+            stop_reason = "target"
+            break
+    elapsed = sum(windows)
+    achieved = window_samples / elapsed if elapsed > 0 else math.inf
+    return {"stop_reason": stop_reason,
+            "drops": drops,
+            "samples": samples,
+            "windows": windows,
+            "wall_s": _clock() - wall_start,
+            "achieved": achieved,
+            "ratio": achieved / rate}
+
+
+def _shutdown_writer(q, writer) -> None:
+    """Bounded sentinel + join for the writer thread (failure legs).
+
+    The sentinel put is timed: a live writer drains its queue and takes
+    it; a writer that died mid-run never will, so the put gives up
+    instead of blocking forever on a queue nobody drains. The join is
+    bounded the same way — failure legs only need the thread gone, not
+    the bytes.
+    """
+    try:
+        q.put(None, timeout=2.0)
+    except queue.Full:
+        pass                            # writer is gone; sentinel is moot
+    writer.join(timeout=2.0)
+
+
 def _write_sidecar(path: Path, ns, cfg: dict, achieved: float, ratio: float,
                    n_reads: int, samples: int, shas: list) -> None:
     """Sidecar JSON with the rate-guard evidence for one capture."""
@@ -393,6 +497,178 @@ def _write_sidecar(path: Path, ns, cfg: dict, achieved: float, ratio: float,
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
 
+def _write_stream_sidecar(path: Path, ns, cfg: dict, achieved: float,
+                          ratio: float, wall_s: float, stop_reason: str,
+                          drops: int, buffers_written: int,
+                          bytes_per_ch: list, shas: list) -> None:
+    """Stream-capture sidecar JSON: rate evidence plus stop forensics.
+
+    Superset of the buffered sidecar's rate fields, plus how the capture
+    ended (``stop_reason``), how many buffers the writer drained, how
+    many buffers were dropped by the bounded queue, the byte-derived
+    duration, and the free disk space at write time (next run's
+    headroom evidence for the 20 Msps ~80 MB/s stream).
+    """
+    doc = {
+        "device": "pluto_plus",
+        "scenario": ns.scenario,
+        "uri": ns.uri,
+        "requested_rate_sps": float(cfg["rate"]),
+        "achieved_rate_sps": float(achieved),
+        "rate_ratio": float(ratio),
+        "rate_guard_min_ratio": RATE_GUARD_MIN_RATIO,
+        "requested_duration_s": float(ns.duration_s),
+        "wall_clock_s": float(wall_s),
+        "stop_reason": stop_reason,
+        "drops": int(drops),
+        "buffers_written": int(buffers_written),
+        "bytes_per_channel": [int(b) for b in bytes_per_ch],
+        "samples_per_channel": int(bytes_per_ch[0]) // BYTES_PER_SAMPLE,
+        "duration_s": (float(bytes_per_ch[0])
+                       / (BYTES_PER_SAMPLE * cfg["rate"])),
+        "dual": bool(cfg["dual"]),
+        "gain_db": float(ns.gain_db),
+        "sha256": list(shas),
+        "free_disk_bytes": int(shutil.disk_usage(path.parent).free),
+    }
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+
+def _stream_once(ns, session_dir: Path, index: int) -> dict | None:
+    """One ``stream`` capture: streamed rx() loop + writer thread.
+
+    Open device, warm-up rx() (discarded), then run ``_stream_produce``
+    against a bounded queue drained by ``_stream_writer``. Finalization
+    order is fixed: ``None`` sentinel -> writer join (a KeyboardInterrupt
+    during the join degrades to a bounded best-effort join so Ctrl+C
+    never orphans the file set) -> map ``"writer_stopped"`` (or an
+    unlabeled early stop) to ``"disk_full"``/``"writer_error"`` via
+    ``stats["error"]`` -> early rate guard: discard the FULL file set
+    and raise ValueError (mono always aborts; buffers already on disk
+    die with it) -> zero total bytes: discard, note on stderr, return
+    None -> otherwise write the stream sidecar and return the manifest
+    entry parts with byte-derived ``duration_s``.
+
+    Unlike the buffered path, a partial stream (disk_full/writer_error/
+    rx_error, or Ctrl+C with data on disk) is KEPT and flagged in
+    ``operator_notes`` — duration 0 means "until Ctrl+C", so the bytes
+    captured before the stop are the deliverable. Zero bytes captured,
+    the early guard, and any post-write assembly failure still remove
+    the FULL file set. It does NOT append to the manifest and does NOT
+    prune session dirs — the front-end owns those.
+    """
+    cfg = SCENARIO_CONFIG[ns.scenario]
+    rate, dual = cfg["rate"], cfg["dual"]
+    center_hz = float(ns.freq_mhz) * 1e6
+    target = int(round(ns.duration_s * rate))
+    base = Path(session_dir) / f"{ns.scenario}_{index:03d}{FILE_EXT}"
+    paths = _channel_paths(base, dual)
+    sidecar = base.with_suffix(".json")
+
+    try:
+        sdr = open_pluto(ns.uri, center_hz, ns.gain_db, rate, dual)
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:
+        print(f"pluto: device open failed: {exc}", file=sys.stderr)
+        return None
+
+    try:
+        sdr.rx()                       # warm-up: read and discarded
+    except KeyboardInterrupt:
+        raise
+    except Exception as exc:
+        print(f"pluto: rx failed: {exc}", file=sys.stderr)
+        return None
+
+    q = queue.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
+    stop_event = threading.Event()
+    stats = {"bytes": [0] * len(paths),
+             "hashers": [hashlib.sha256() for _ in paths],
+             "error": None, "items": 0}
+    writer = threading.Thread(target=_stream_writer,
+                              args=(q, paths, stats, stop_event),
+                              daemon=True)
+    writer.start()
+
+    try:
+        result = _stream_produce(sdr, q, stop_event, target, rate)
+    except KeyboardInterrupt:
+        _shutdown_writer(q, writer)
+        _discard(paths, sidecar)
+        print("interrupted; partial capture removed", file=sys.stderr)
+        raise
+    except Exception as exc:
+        _shutdown_writer(q, writer)
+        _discard(paths, sidecar)
+        print(f"pluto: stream capture failed: {exc}", file=sys.stderr)
+        return None
+
+    # Finalize + post-write assembly under the zero-orphan umbrella
+    # (mirrors capture_once): any failure after files may exist removes
+    # the FULL file set inside the backend, where it is known.
+    try:
+        # Sentinel then join. The sentinel put is timed: a writer that
+        # died mid-run never drains its queue, and an untimed put would
+        # block forever on it. A KeyboardInterrupt during the join
+        # degrades to a bounded best-effort join and finalization goes
+        # on (the writer needs far less than 2 s to drain 8 buffers).
+        try:
+            q.put(None, timeout=2.0)
+        except queue.Full:
+            pass                       # dead writer: the sentinel is moot
+        try:
+            writer.join()
+        except KeyboardInterrupt:
+            writer.join(timeout=2.0)
+
+        stop_reason = result["stop_reason"]
+        if (stats["error"] is not None
+                and stop_reason in (None, "writer_stopped")):
+            enospc = (isinstance(stats["error"], OSError)
+                      and stats["error"].errno == errno.ENOSPC)
+            stop_reason = "disk_full" if enospc else "writer_error"
+
+        if stop_reason == "early_rate_guard":
+            _discard(paths, sidecar)   # buffers 1-2 may already be on disk
+            detail = (f"achieved {result['achieved']/1e6:.3f} of "
+                      f"{rate/1e6:.3f} Msps ({result['ratio']*100:.1f}%)")
+            raise ValueError(
+                f"pluto rate guard ({ns.scenario}): {detail}; mono capture "
+                "aborted (zero-orphan)")
+
+        total_bytes = sum(stats["bytes"])
+        if total_bytes == 0:
+            _discard(paths, sidecar)
+            print("pluto: stream produced no data", file=sys.stderr)
+            return None
+
+        warn = ""
+        if stop_reason in ("disk_full", "writer_error", "rx_error"):
+            warn += f" [stream partial: {stop_reason}]"
+        if result["drops"] > 0:
+            warn += f" [stream drops: {result['drops']}]"
+
+        shas = [h.hexdigest() for h in stats["hashers"]]
+        _write_stream_sidecar(sidecar, ns, cfg, result["achieved"],
+                              result["ratio"], result["wall_s"],
+                              stop_reason, result["drops"], stats["items"],
+                              stats["bytes"], shas)
+        # rf_chain context belongs to the entry's operator_notes (the
+        # schema's rf_chain object stays reserved for splitter/cable
+        # metadata).
+        ns.notes = (ns.notes + f" [rf_chain: {cfg['rf_chain']}]").strip()
+        parts = entry_parts(ns, str(base), shas, warn=warn)
+        parts["duration_s"] = stats["bytes"][0] / (BYTES_PER_SAMPLE * rate)
+        parts["size_bytes"] = total_bytes
+        parts["sidecar_path"] = str(sidecar)
+        return parts
+    except BaseException:
+        _shutdown_writer(q, writer)
+        _discard(paths, sidecar)
+        raise
+
+
 def capture_once(ns, session_dir: Path, index: int) -> dict | None:
     """Run one Pluto+ capture; return manifest entry parts.
 
@@ -403,8 +679,12 @@ def capture_once(ns, session_dir: Path, index: int) -> dict | None:
     partial capture and re-raises. The mono rate-guard abort raises
     ValueError BEFORE anything is written (zero-orphan). It does NOT
     append to the manifest and does NOT prune session dirs — the
-    front-end owns those.
+    front-end owns those. The ``stream`` scenario dispatches to
+    ``_stream_once`` (per-buffer streaming via the writer thread) before
+    the buffered loop is considered.
     """
+    if ns.scenario == "stream":
+        return _stream_once(ns, session_dir, index)
     cfg = SCENARIO_CONFIG[ns.scenario]
     rate, dual = cfg["rate"], cfg["dual"]
     buffer_size = int(rate) if dual else MONO_BUFFER_SAMPLES

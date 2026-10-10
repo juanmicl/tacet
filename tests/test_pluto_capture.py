@@ -281,10 +281,11 @@ def test_open_pluto_write_order():
 
 
 def make_ns(freq_mhz=5800.0, duration_s=1.0, gain_db=30.0,
-            scenario="o4-capture"):
+            scenario="o4-capture", uri="ip:fake", notes=""):
     return SimpleNamespace(freq_mhz=freq_mhz, duration_s=duration_s,
                            gain_db=gain_db, lna=32, vga=32,
-                           scenario=scenario, scan_fm=False)
+                           scenario=scenario, scan_fm=False,
+                           uri=uri, notes=notes)
 
 
 def test_validate_envelope_pluto():
@@ -771,6 +772,75 @@ def test_post_write_failure_cleans_file_set():
         assert [p for p in Path("data").rglob("*") if p.is_file()] == []
         # the empty session dirs stay: dir pruning is front-end-owned
         assert not Path("manifest.json").exists()
+
+
+# --- 14. Stream capture: producer loop, early rate guard, zero-orphan ----------
+
+
+def _raising_opener(path, mode):
+    """Opener seam that fails at OPEN with ENOSPC (disk full at start)."""
+    import errno
+    raise OSError(errno.ENOSPC, "no space left on device")
+
+
+def test_stream_target_stop_full_path():
+    # duration 1.0 s -> target 20e6 samples -> ceil(20e6 / 2**20) = 20 reads.
+    # rx() is paced (50 ms per buffer) so the fake producer is slower than
+    # the real writer thread (sha256 + 4 MiB write per buffer): the queue
+    # never fills and drops == 0 is deterministic instead of a race
+    # against this host's disk/hash throughput.
+    def paced_rx_fn(sdr):
+        time.sleep(0.05)
+        return np.zeros(BUF_MONO, dtype=np.complex64)
+
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=1.0)
+    with _pluto_ctx(rx_fn=paced_rx_fn):
+        session = Path("data/signature_capture/20261010T000000Z")
+        session.mkdir(parents=True)
+        parts = pluto.capture_once(ns, session, 0)
+        assert parts is not None
+        base = session / "stream_000.cs16"
+        assert base.exists()
+        assert parts["duration_s"] > 0.9          # byte-derived, ~1.0
+        import hashlib
+        assert parts["channels"][0]["sha256"] == \
+            hashlib.sha256(base.read_bytes()).hexdigest()
+        side = json.loads((session / "stream_000.json").read_text())
+        assert side["stop_reason"] == "target"
+        assert side["drops"] == 0 and side["requested_duration_s"] == 1.0
+        assert side["duration_s"] == parts["duration_s"]
+
+
+def test_stream_early_rate_guard_zero_orphan():
+    # scripted clock: consecutive calls 0.2 s apart -> each rx() window
+    # is 0.2 s -> achieved = 2**20 / 0.2 = 5.24 Msps -> ratio 0.26 < 0.90
+    seq = iter([0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0])
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=5.0)
+    # 11 scripted values cover every consumer: the producer's wall-clock
+    # reads (start + one per return) plus 2 per timed rx() window.
+    with _pluto_ctx(rx_fn=mono_rx_fn(), clock=lambda: next(seq)):
+        session = Path("data/signature_capture/20261010T000001Z")
+        session.mkdir(parents=True)
+        import pytest
+        with pytest.raises(ValueError, match="rate guard"):
+            pluto.capture_once(ns, session, 0)
+        assert not (session / "stream_000.cs16").exists()
+        assert not (session / "stream_000.json").exists()
+
+
+def test_stream_enospc_first_write_discards():
+    # opener raises OSError(ENOSPC) at open -> zero bytes -> None
+    ns = make_ns(scenario="stream", freq_mhz=5196.0, duration_s=1.0)
+    with _pluto_ctx(rx_fn=mono_rx_fn()):
+        session = Path("data/signature_capture/20261010T000002Z")
+        session.mkdir(parents=True)
+        old = pluto._opener
+        pluto._opener = _raising_opener
+        try:
+            assert pluto.capture_once(ns, session, 0) is None
+        finally:
+            pluto._opener = old
+        assert not (session / "stream_000.cs16").exists()
 
 
 if __name__ == "__main__":
