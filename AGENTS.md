@@ -108,12 +108,17 @@ manifest.json   # recording index (tracked in git)
 - Code imports the installed package (`from tacet.dsp import coherence`);
   notebooks and tests run against the project venv.
 - MIT license. Public repo from day one (proof-of-prior-work matters).
-- **Clean-room rule**: another GitHub project (`arall/sigint`, a SIGINT
-  mesh framework) has NO LICENSE. We may take architecture *ideas* (hybrid
-  autonomous nodes + central orchestration, SQLite DET logging, RSSI
-  calibration with Huber regression, ATAK/CoT export) but MUST NOT copy
-  any of its code. A license request issue is open; if it gets MIT/Apache
-  we may build on it, until then: zero code reuse.
+- `arall/sigint` (SIGINT mesh framework for ATAK) is Apache-2.0 since
+  commit `245be9c` (2026-12-14): reading and reusing its code is allowed.
+  Architecture ideas we already track there: hybrid autonomous nodes +
+  central orchestration, SQLite DET logging, RSSI calibration with Huber
+  regression, ATAK/CoT export. When taking code: pin a commit at or after
+  `245be9c`, keep the Apache-2.0 notice and state the changes in the file
+  header, ship the Apache-2.0 text with any distribution, and validate the
+  result against our recordings like any other detector. Take its
+  detection, capture and geolocation code only. Its content decoders
+  (voice, video frames, pager and mesh messages) conflict with the
+  receive-only rule: no interception of communication content.
 - A public `uav_detector.py` was reviewed and REJECTED (FSPL sign error,
   Nyquist violation in CSI processing, beacon heuristics that flag every
   WiFi router). Do not resurrect its logic. Only salvageable idea: DJI/Parrot
