@@ -80,6 +80,23 @@ uv run tacet capture control --device pluto --freq-mhz 98.5 --gain-db 30 \
     --label background --condition tx_off --dry-run
 ```
 
+Long recordings use the `stream` scenario: buffers go to disk as they
+arrive, so a session is limited by free disk space rather than by RAM.
+
+```bash
+uv run tacet capture stream --device pluto --freq-mhz 5196 --gain-db 30 \
+    --label dji_o4 --condition tx_off --rate-msps 2.56 --duration-s 60
+```
+
+`--duration-s 0` runs until Ctrl+C. A line on stderr reports samples,
+achieved rate, drops and free disk every 5 s, and each session writes a
+JSON sidecar with its stop reason. A mono capture is aborted when the
+Pluto+ delivers less than 90% of the requested rate. On our bench
+(October 2026) the Pluto+ to host link sustained about 77% of 2.56 Msps
+and no rate passed that guard, so `stream` is covered by unit tests only
+and no hardware run has completed yet. The measurements are in the
+transport note of [docs/p0_signature_report.md](docs/p0_signature_report.md).
+
 Notebooks live in `notebooks/`, answer one question each, and run top to
 bottom against the project venv (notebook 02 falls back to clearly labeled
 synthetic data when no recordings exist). For bench captures with the
