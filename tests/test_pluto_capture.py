@@ -333,15 +333,19 @@ def test_validate_stream_duration_zero_and_uncapped():
 
 
 def test_validate_stream_rejects_negative():
-    import pytest
-    with pytest.raises(ValueError, match="0 or more"):
+    try:
         pluto.validate(make_ns(scenario="stream", duration_s=-1.0))
+        raise AssertionError("expected ValueError for a negative duration")
+    except ValueError as exc:
+        assert "0 or more" in str(exc)
 
 
 def test_validate_o4_capture_still_capped():
-    import pytest
-    with pytest.raises(ValueError, match="1-15"):
+    try:
         pluto.validate(make_ns(scenario="o4-capture", duration_s=16.0))
+        raise AssertionError("expected ValueError above the o4-capture cap")
+    except ValueError as exc:
+        assert "1-15" in str(exc)
 
 
 # --- 3d. stream --rate-msps override --------------------------------------------
@@ -374,120 +378,126 @@ def test_effective_rate_override_and_default():
         make_ns(scenario="stream", rate_msps=2.5)) == 2_500_000
 
 
-def test_to_iq_bytes_matches_write_cs16(tmp_path):
-    z = np.array([1e5 - 2e5j, -40000 + 40000j], dtype=np.complex64)
-    p = tmp_path / "ref.cs16"
-    pluto._write_cs16(p, z)
-    assert pluto._to_iq_bytes(z) == p.read_bytes()
+def test_to_iq_bytes_matches_write_cs16():
+    with tempfile.TemporaryDirectory() as tmp:
+        z = np.array([1e5 - 2e5j, -40000 + 40000j], dtype=np.complex64)
+        p = Path(tmp) / "ref.cs16"
+        pluto._write_cs16(p, z)
+        assert pluto._to_iq_bytes(z) == p.read_bytes()
 
 
 # --- 3c. Streaming writer thread -----------------------------------------------
 
 
-def test_stream_writer_writes_and_hashes(tmp_path):
-    import hashlib, queue, threading
-    p = tmp_path / "s_000.cs16"
-    q, ev = queue.Queue(), threading.Event()
-    stats = _stream_stats(1)
-    t = threading.Thread(target=pluto._stream_writer, args=(q, [p], stats, ev))
-    t.start()
-    data = b"\x01\x02\x03\x04"
-    q.put(data); q.put(None); t.join(timeout=5)
-    assert p.read_bytes() == data
-    assert stats["bytes"] == [4] and stats["items"] == 1
-    assert stats["hashers"][0].hexdigest() == hashlib.sha256(data).hexdigest()
-
-
-def test_stream_writer_dual_tuple_one_item_two_channels(tmp_path):
-    import queue, threading
-    p1, p2 = tmp_path / "a.cs16", tmp_path / "b.cs16"
-    q, ev = queue.Queue(), threading.Event()
-    stats = _stream_stats(2)
-    t = threading.Thread(target=pluto._stream_writer, args=(q, [p1, p2], stats, ev))
-    t.start()
-    q.put((b"\x01\x01", b"\x02\x02")); q.put(None); t.join(timeout=5)
-    assert p1.read_bytes() == b"\x01\x01" and p2.read_bytes() == b"\x02\x02"
-    assert stats["bytes"] == [2, 2] and stats["items"] == 1
-
-
-def test_stream_writer_enospc_sets_stop_event(tmp_path):
-    import errno, os, queue, threading
-    class BoomFile:
-        def write(self, data): raise OSError(errno.ENOSPC, "no space")
-        def close(self): pass
-    q, ev = queue.Queue(), threading.Event()
-    stats = _stream_stats(1)
-    old = pluto._opener
-    pluto._opener = lambda path, mode: BoomFile()
-    try:
-        t = threading.Thread(target=pluto._stream_writer,
-                             args=(q, [tmp_path / "x.cs16"], stats, ev))
+def test_stream_writer_writes_and_hashes():
+    with tempfile.TemporaryDirectory() as tmp:
+        import hashlib, queue, threading
+        p = Path(tmp) / "s_000.cs16"
+        q, ev = queue.Queue(), threading.Event()
+        stats = _stream_stats(1)
+        t = threading.Thread(target=pluto._stream_writer, args=(q, [p], stats, ev))
         t.start()
-        q.put(b"data"); t.join(timeout=5)
-    finally:
-        pluto._opener = old
-    assert ev.is_set()
-    assert isinstance(stats["error"], OSError)
+        data = b"\x01\x02\x03\x04"
+        q.put(data); q.put(None); t.join(timeout=5)
+        assert p.read_bytes() == data
+        assert stats["bytes"] == [4] and stats["items"] == 1
+        assert stats["hashers"][0].hexdigest() == hashlib.sha256(data).hexdigest()
 
 
-def test_stream_writer_close_failure_never_raises(tmp_path):
-    # A close()-time flush failure (real ENOSPC class: buffered writes
-    # succeed, close re-flushes and re-raises) must not escape the
-    # writer: error recorded, stop_event set, no traceback on stderr.
-    import errno, queue, threading
-    class CloseBoom:
-        def write(self, data): pass
-        def close(self): raise OSError(errno.ENOSPC, "no space on close")
-    q, ev = queue.Queue(), threading.Event()
-    stats = _stream_stats(1)
-    old = pluto._opener
-    pluto._opener = lambda path, mode: CloseBoom()
-    err = io.StringIO()
-    try:
-        t = threading.Thread(target=pluto._stream_writer,
-                             args=(q, [tmp_path / "x.cs16"], stats, ev))
+def test_stream_writer_dual_tuple_one_item_two_channels():
+    with tempfile.TemporaryDirectory() as tmp:
+        import queue, threading
+        p1, p2 = Path(tmp) / "a.cs16", Path(tmp) / "b.cs16"
+        q, ev = queue.Queue(), threading.Event()
+        stats = _stream_stats(2)
+        t = threading.Thread(target=pluto._stream_writer, args=(q, [p1, p2], stats, ev))
         t.start()
-        q.put(b"data"); q.put(None)
-        with contextlib.redirect_stderr(err):
-            t.join(timeout=5)
-    finally:
-        pluto._opener = old
-    assert not t.is_alive()
-    assert "Traceback" not in err.getvalue()   # nothing escaped the writer
-    assert isinstance(stats["error"], OSError)
-    assert ev.is_set()
+        q.put((b"\x01\x01", b"\x02\x02")); q.put(None); t.join(timeout=5)
+        assert p1.read_bytes() == b"\x01\x01" and p2.read_bytes() == b"\x02\x02"
+        assert stats["bytes"] == [2, 2] and stats["items"] == 1
 
 
-def test_stream_writer_mid_open_failure_closes_opened(tmp_path):
-    # If the second channel open fails, the FIRST already-opened file
-    # must still be closed by the finally block (no fd leak), with the
-    # error recorded and the producer told to stop.
-    import errno, queue, threading
-    opened, closed = [], []
-    class Fake:
-        def write(self, data): pass
-        def close(self): closed.append("closed")
-    def opener(path, mode):
-        if len(opened) == 1:
-            raise OSError(errno.ENOSPC, "no space on second open")
-        opened.append(Fake())
-        return opened[-1]
-    q, ev = queue.Queue(), threading.Event()
-    stats = _stream_stats(2)
-    old = pluto._opener
-    pluto._opener = opener
-    try:
-        t = threading.Thread(target=pluto._stream_writer,
-                             args=(q, [tmp_path / "a.cs16",
-                                       tmp_path / "b.cs16"], stats, ev))
-        t.start()
-        q.put(b"data"); t.join(timeout=5)
-    finally:
-        pluto._opener = old
-    assert closed == ["closed"]        # the first open survived as a close
-    assert isinstance(stats["error"], OSError)
-    assert ev.is_set()
-    assert stats["items"] == 0
+def test_stream_writer_enospc_sets_stop_event():
+    with tempfile.TemporaryDirectory() as tmp:
+        import errno, os, queue, threading
+        class BoomFile:
+            def write(self, data): raise OSError(errno.ENOSPC, "no space")
+            def close(self): pass
+        q, ev = queue.Queue(), threading.Event()
+        stats = _stream_stats(1)
+        old = pluto._opener
+        pluto._opener = lambda path, mode: BoomFile()
+        try:
+            t = threading.Thread(target=pluto._stream_writer,
+                                 args=(q, [Path(tmp) / "x.cs16"], stats, ev))
+            t.start()
+            q.put(b"data"); t.join(timeout=5)
+        finally:
+            pluto._opener = old
+        assert ev.is_set()
+        assert isinstance(stats["error"], OSError)
+
+
+def test_stream_writer_close_failure_never_raises():
+    with tempfile.TemporaryDirectory() as tmp:
+        # A close()-time flush failure (real ENOSPC class: buffered writes
+        # succeed, close re-flushes and re-raises) must not escape the
+        # writer: error recorded, stop_event set, no traceback on stderr.
+        import errno, queue, threading
+        class CloseBoom:
+            def write(self, data): pass
+            def close(self): raise OSError(errno.ENOSPC, "no space on close")
+        q, ev = queue.Queue(), threading.Event()
+        stats = _stream_stats(1)
+        old = pluto._opener
+        pluto._opener = lambda path, mode: CloseBoom()
+        err = io.StringIO()
+        try:
+            t = threading.Thread(target=pluto._stream_writer,
+                                 args=(q, [Path(tmp) / "x.cs16"], stats, ev))
+            t.start()
+            q.put(b"data"); q.put(None)
+            with contextlib.redirect_stderr(err):
+                t.join(timeout=5)
+        finally:
+            pluto._opener = old
+        assert not t.is_alive()
+        assert "Traceback" not in err.getvalue()   # nothing escaped the writer
+        assert isinstance(stats["error"], OSError)
+        assert ev.is_set()
+
+
+def test_stream_writer_mid_open_failure_closes_opened():
+    with tempfile.TemporaryDirectory() as tmp:
+        # If the second channel open fails, the FIRST already-opened file
+        # must still be closed by the finally block (no fd leak), with the
+        # error recorded and the producer told to stop.
+        import errno, queue, threading
+        opened, closed = [], []
+        class Fake:
+            def write(self, data): pass
+            def close(self): closed.append("closed")
+        def opener(path, mode):
+            if len(opened) == 1:
+                raise OSError(errno.ENOSPC, "no space on second open")
+            opened.append(Fake())
+            return opened[-1]
+        q, ev = queue.Queue(), threading.Event()
+        stats = _stream_stats(2)
+        old = pluto._opener
+        pluto._opener = opener
+        try:
+            t = threading.Thread(target=pluto._stream_writer,
+                                 args=(q, [Path(tmp) / "a.cs16",
+                                           Path(tmp) / "b.cs16"], stats, ev))
+            t.start()
+            q.put(b"data"); t.join(timeout=5)
+        finally:
+            pluto._opener = old
+        assert closed == ["closed"]        # the first open survived as a close
+        assert isinstance(stats["error"], OSError)
+        assert ev.is_set()
+        assert stats["items"] == 0
 
 
 # --- 4. Entry schema round-trip through the REAL front-end ---------------------
@@ -876,9 +886,11 @@ def test_stream_early_rate_guard_zero_orphan():
     with _pluto_ctx(rx_fn=mono_rx_fn(), clock=lambda: next(seq)):
         session = Path("data/signature_capture/20261010T000001Z")
         session.mkdir(parents=True)
-        import pytest
-        with pytest.raises(ValueError, match="rate guard"):
+        try:
             pluto.capture_once(ns, session, 0)
+            raise AssertionError("expected the rate guard to abort")
+        except ValueError as exc:
+            assert "rate guard" in str(exc)
         assert not (session / "stream_000.cs16").exists()
         assert not (session / "stream_000.json").exists()
 
