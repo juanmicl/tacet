@@ -258,7 +258,6 @@ uv run python scripts/execute_notebook.py notebooks/07_dvda_detector_validation.
 ## Measurement basis
 
 docs/elrs_detector_report.md (v1 occupancy attempt), notebooks 04-07,
-src/tacet/dsp/dvda.py with tests/test_dvda.py, the DVDA spec
-(.opencode/superpowers/specs/2026-09-23-dvda-detector-design.md,
-local). Firmware values cited from ExpressLRS (GPL-3.0), facts only.
-Semtech SX1280 datasheet Rev 3.2 for the FLRC physical layer.
+src/tacet/dsp/dvda.py with tests/test_dvda.py. Firmware values cited
+from ExpressLRS (GPL-3.0), facts only. Semtech SX1280 datasheet Rev 3.2
+for the FLRC physical layer.
